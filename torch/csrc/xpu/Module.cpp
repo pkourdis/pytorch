@@ -3,6 +3,7 @@
 #include <ATen/xpu/XPUContext.h>
 #include <ATen/xpu/XPUGeneratorImpl.h>
 #include <ATen/xpu/XPUGraphsUtils.h>
+#include <ATen/xpu/level_zero_stub/ATenLevelZero.h>
 #include <c10/xpu/XPUCachingAllocator.h>
 #include <c10/xpu/XPUFunctions.h>
 #include <torch/csrc/Module.h>
@@ -16,6 +17,9 @@
 #include <torch/csrc/xpu/Module.h>
 #include <torch/csrc/xpu/XPUPluggableAllocator.h>
 #include <torch/csrc/xpu/memory_snapshot.h>
+
+#include <variant>
+#include <vector>
 
 using namespace torch;
 
@@ -914,9 +918,135 @@ PyMethodDef* THXPModule_methods() {
 
 namespace torch::xpu {
 
+// Order host work on a stream (used by torch.distributed._transport stream
+// transfers): a host function runs when the stream reaches it, and later stream
+// work waits on a host-signalled event that is reset in-stream for reuse and
+// graph replay. Commands are appended to the queue's in-order immediate command
+// list directly, since SYCL native commands are unsupported on Level Zero.
+static void registerXpuHostFunction(PyObject* module) {
+#ifndef _WIN32
+  auto m = py::handle(module).cast<py::module>();
+  auto ze_check = [](ze_result_t result, const char* what) {
+    TORCH_CHECK(
+        result == ZE_RESULT_SUCCESS,
+        what,
+        " failed with Level Zero error ",
+        static_cast<int64_t>(result));
+  };
+  m.def("_xpu_createHostEvents", [ze_check](int64_t count) {
+    const auto& ze = at::globalContext().getLevelZero();
+    auto context = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(
+        c10::xpu::get_device_context());
+    ze_event_pool_desc_t pool_desc{
+        ZE_STRUCTURE_TYPE_EVENT_POOL_DESC,
+        nullptr,
+        ZE_EVENT_POOL_FLAG_HOST_VISIBLE,
+        static_cast<uint32_t>(count)};
+    ze_event_pool_handle_t pool = nullptr;
+    ze_check(
+        ze.zeEventPoolCreate(context, &pool_desc, 0, nullptr, &pool),
+        "zeEventPoolCreate");
+    std::vector<uintptr_t> events;
+    for (int64_t i = 0; i < count; ++i) {
+      ze_event_desc_t desc{
+          ZE_STRUCTURE_TYPE_EVENT_DESC,
+          nullptr,
+          static_cast<uint32_t>(i),
+          ZE_EVENT_SCOPE_FLAG_HOST,
+          ZE_EVENT_SCOPE_FLAG_HOST};
+      ze_event_handle_t event = nullptr;
+      ze_check(ze.zeEventCreate(pool, &desc, &event), "zeEventCreate");
+      events.push_back(reinterpret_cast<uintptr_t>(event));
+    }
+    return std::make_tuple(reinterpret_cast<uintptr_t>(pool), events);
+  });
+  m.def(
+      "_xpu_destroyHostEvents",
+      [](uintptr_t pool, const std::vector<uintptr_t>& events) {
+        const auto& ze = at::globalContext().getLevelZero();
+        for (auto event : events) {
+          // NOLINTNEXTLINE(performance-no-int-to-ptr)
+          ze.zeEventDestroy(reinterpret_cast<ze_event_handle_t>(event));
+        }
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        ze.zeEventPoolDestroy(reinterpret_cast<ze_event_pool_handle_t>(pool));
+      });
+  m.def("_xpu_hostEventSignal", [ze_check](uintptr_t event) {
+    ze_check(
+        at::globalContext().getLevelZero().zeEventHostSignal(
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            reinterpret_cast<ze_event_handle_t>(event)),
+        "zeEventHostSignal");
+  });
+  // Raises if nothing was appended; returns false if the host function was
+  // appended but the wait was not, which leaves later stream work unordered.
+  m.def(
+      "_xpu_enqueueHostFunctionAndWait",
+      [ze_check](
+          int64_t stream_id,
+          c10::DeviceIndex device_index,
+          int64_t device_type,
+          uintptr_t host_fn,
+          uintptr_t event) {
+        using HostFn = void (*)(void*);
+        using AppendHostFunction = ze_result_t (*)(
+            ze_command_list_handle_t,
+            HostFn,
+            void*,
+            const void*,
+            ze_event_handle_t,
+            uint32_t,
+            ze_event_handle_t*);
+        const auto& ze = at::globalContext().getLevelZero();
+        auto stream = at::xpu::XPUStream::unpack3(
+            stream_id, device_index, static_cast<c10::DeviceType>(device_type));
+        auto& queue = stream.queue();
+        TORCH_CHECK(
+            queue.is_in_order(),
+            "XPU host functions require an in-order queue");
+        auto native =
+            sycl::get_native<sycl::backend::ext_oneapi_level_zero>(queue);
+        TORCH_CHECK(
+            std::holds_alternative<ze_command_list_handle_t>(native),
+            "XPU host functions require a queue on an immediate command list");
+        auto list = std::get<ze_command_list_handle_t>(native);
+        // Experimental entry point (driver_experimental/zex_cmdlist.h).
+        static AppendHostFunction append_host_function = [&]() {
+          auto driver = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(
+              queue.get_context().get_platform());
+          void* address = nullptr;
+          ze.zeDriverGetExtensionFunctionAddress(
+              driver, "zeCommandListAppendHostFunction", &address);
+          return reinterpret_cast<AppendHostFunction>(address);
+        }();
+        TORCH_CHECK(
+            append_host_function,
+            "Level Zero driver lacks zeCommandListAppendHostFunction");
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto ze_event = reinterpret_cast<ze_event_handle_t>(event);
+        ze_check(
+            append_host_function(
+                list,
+                // NOLINTNEXTLINE(performance-no-int-to-ptr)
+                reinterpret_cast<HostFn>(host_fn),
+                nullptr,
+                nullptr,
+                nullptr,
+                0,
+                nullptr),
+            "zeCommandListAppendHostFunction");
+        return ze.zeCommandListAppendWaitOnEvents(list, 1, &ze_event) ==
+            ZE_RESULT_SUCCESS &&
+            ze.zeCommandListAppendEventReset(list, ze_event) ==
+            ZE_RESULT_SUCCESS;
+      });
+#endif
+}
+
 void initModule(PyObject* module) {
   registerXpuDeviceProperties(module);
   registerXpuPluggableAllocator(module);
+  registerXpuHostFunction(module);
   initXpuMethodBindings(module);
 }
 

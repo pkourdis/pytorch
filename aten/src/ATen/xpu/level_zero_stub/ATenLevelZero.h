@@ -33,15 +33,23 @@ namespace at::xpu {
 // ATen/xpu/detail/LazyLevelZero.cpp accordingly (e.g., via one of the stub
 // macros).
 
-#define AT_FORALL_ZE(_)        \
-  _(zeModuleCreate)            \
-  _(zeModuleDestroy)           \
-  _(zeKernelCreate)            \
-  _(zeKernelDestroy)           \
-  _(zeKernelGetProperties)     \
-  _(zeMemGetAllocProperties)   \
-  _(zeModuleBuildLogGetString) \
-  _(zeModuleBuildLogDestroy)
+#define AT_FORALL_ZE(_)                  \
+  _(zeModuleCreate)                      \
+  _(zeModuleDestroy)                     \
+  _(zeKernelCreate)                      \
+  _(zeKernelDestroy)                     \
+  _(zeKernelGetProperties)               \
+  _(zeMemGetAllocProperties)             \
+  _(zeModuleBuildLogGetString)           \
+  _(zeModuleBuildLogDestroy)             \
+  _(zeDriverGetExtensionFunctionAddress) \
+  _(zeEventPoolCreate)                   \
+  _(zeEventPoolDestroy)                  \
+  _(zeEventCreate)                       \
+  _(zeEventDestroy)                      \
+  _(zeEventHostSignal)                   \
+  _(zeCommandListAppendWaitOnEvents)     \
+  _(zeCommandListAppendEventReset)
 
 extern "C" typedef struct LevelZero {
 // Intel level zero is not defaultly available on Windows.

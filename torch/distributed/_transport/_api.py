@@ -19,6 +19,14 @@ from ._work import _validate_timeout, wait_all
 
 if TYPE_CHECKING:
     from ._cuda_stream import _CudaStreamOrdering
+    from ._xpu_stream import _XpuStreamOrdering
+
+
+def _current_stream() -> torch.cuda.Stream | torch.xpu.Stream:
+    accelerator = torch.accelerator.current_accelerator()
+    if accelerator is None:
+        raise RuntimeError("stream transfers require a CUDA or XPU device")
+    return torch.get_device_module(accelerator).current_stream()
 
 
 # TCPStore polls with an int millisecond timeout.
@@ -164,18 +172,21 @@ class Transport(ABC):
     unregistering memory or closing; local completion does not establish that a peer has stopped accessing
     this endpoint. Descriptors are invalid after unregistration or their owner closes.
 
-    ``read_stream`` and ``write_stream`` order transfers on the current CUDA
-    stream: the transfer starts after prior work on the stream, and later work
-    waits for it to complete. They return after enqueueing, without holding SMs
-    while the transfer is in flight, and can be captured in CUDA graphs.
-    Transfer failures terminate the process, since consumers may already be
-    enqueued. Ordinary ``read`` and ``write`` do not interact with CUDA streams.
+    ``read_stream`` and ``write_stream`` order transfers on the current CUDA or
+    XPU stream: the transfer starts after prior work on the stream, and later
+    work waits for it to complete. They return after enqueueing, without holding
+    compute units while the transfer is in flight, and can be captured in CUDA
+    or XPU graphs. Transfer failures terminate the process, since consumers may
+    already be enqueued. Ordinary ``read`` and ``write`` do not interact with
+    streams.
     """
 
     def __init__(self, device: torch.device | str | None = None) -> None:
         self.device = torch.device(device) if device is not None else None
         self._default_timeout: float | None = None
-        self._cuda_streams: dict[tuple[int, int], _CudaStreamOrdering] = {}
+        self._stream_orderings: dict[
+            tuple[str, int, int], _CudaStreamOrdering | _XpuStreamOrdering
+        ] = {}
 
     def _check_device(self, device: torch.device) -> None:
         if self.device is not None and (
@@ -376,7 +387,7 @@ class Transport(ABC):
         local_buffer: MemoryView,
         remote_buffer: RemoteBuffer,
         *,
-        stream: torch.cuda.Stream | None = None,
+        stream: torch.cuda.Stream | torch.xpu.Stream | None = None,
         timeout: float | None = None,
     ) -> None:
         """Write a local view in order on ``stream`` (default: current).
@@ -388,16 +399,14 @@ class Transport(ABC):
             raise ValueError("stream transfers require a positive timeout")
         self._check_transfer(local_buffer, remote_buffer, mutable=False)
         submit = partial(self.write_async, local_buffer, remote_buffer, timeout=timeout)
-        self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(
-            submit, local_buffer
-        )
+        self._stream_ordering(stream or _current_stream()).enqueue(submit, local_buffer)
 
     def read_stream(
         self,
         local_buffer: MutableMemoryView,
         remote_buffer: RemoteBuffer,
         *,
-        stream: torch.cuda.Stream | None = None,
+        stream: torch.cuda.Stream | torch.xpu.Stream | None = None,
         timeout: float | None = None,
     ) -> None:
         """Read into a local view in order on ``stream`` (default: current)."""
@@ -406,35 +415,47 @@ class Transport(ABC):
             raise ValueError("stream transfers require a positive timeout")
         self._check_transfer(local_buffer, remote_buffer, mutable=True)
         submit = partial(self.read_async, local_buffer, remote_buffer, timeout=timeout)
-        self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(
-            submit, local_buffer
-        )
+        self._stream_ordering(stream or _current_stream()).enqueue(submit, local_buffer)
 
     def _check_transfer(  # noqa: B027
         self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
     ) -> None:
-        """Validate a transfer before it is enqueued on a CUDA stream."""
+        """Validate a transfer before it is enqueued on a stream."""
 
-    def _cuda_stream(self, stream: torch.cuda.Stream) -> _CudaStreamOrdering:
-        from ._cuda_stream import _CudaStreamOrdering
+    def _stream_ordering(
+        self, stream: torch.cuda.Stream | torch.xpu.Stream
+    ) -> _CudaStreamOrdering | _XpuStreamOrdering:
+        index = stream.device.index
+        if isinstance(stream, torch.cuda.Stream):
+            key = ("cuda", index, stream.cuda_stream)
+            if key not in self._stream_orderings:
+                from ._cuda_stream import _CudaStreamOrdering
 
-        key = (stream.device.index, stream.cuda_stream)
-        if key not in self._cuda_streams:
-            self._cuda_streams[key] = _CudaStreamOrdering(stream)
-        return self._cuda_streams[key]
+                self._stream_orderings[key] = _CudaStreamOrdering(stream)
+        elif isinstance(stream, torch.xpu.Stream):
+            key = ("xpu", index, stream.sycl_queue)
+            if key not in self._stream_orderings:
+                from ._xpu_stream import _XpuStreamOrdering
 
-    def _cuda_stream_views(self) -> list[MemoryView]:
+                self._stream_orderings[key] = _XpuStreamOrdering(stream)
+        else:
+            raise ValueError(
+                f"stream transfers require a CUDA or XPU stream, got {stream}"
+            )
+        return self._stream_orderings[key]
+
+    def _stream_views(self) -> list[MemoryView]:
         """Return views retained by enqueued or captured stream transfers."""
         return [
             view
-            for ordering in self._cuda_streams.values()
+            for ordering in self._stream_orderings.values()
             for view in ordering.retained_views()
         ]
 
-    def _close_cuda_streams(self) -> None:
-        for ordering in self._cuda_streams.values():
+    def _close_streams(self) -> None:
+        for ordering in self._stream_orderings.values():
             ordering.close()
-        self._cuda_streams.clear()
+        self._stream_orderings.clear()
 
     async def write_async(
         self,

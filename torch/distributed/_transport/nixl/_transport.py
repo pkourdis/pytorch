@@ -62,8 +62,8 @@ class NIXLTransport(Transport):
         timeout: float = 30.0,
     ) -> None:
         super().__init__(device)
-        if self.device is not None and self.device.type not in ("cpu", "cuda"):
-            raise ValueError("NIXL transport requires a CPU or CUDA device")
+        if self.device is not None and self.device.type not in ("cpu", "cuda", "xpu"):
+            raise ValueError("NIXL transport requires a CPU, CUDA or XPU device")
         if not plugin:
             raise ValueError("plugin cannot be empty")
         if num_threads < 0:
@@ -184,8 +184,8 @@ class NIXLTransport(Transport):
         if tensor.numel() == 0:
             raise ValueError("cannot register an empty tensor")
         self._check_device(tensor.device)
-        if tensor.device.type not in ("cpu", "cuda"):
-            raise ValueError("NIXL transport requires CPU or CUDA tensors")
+        if tensor.device.type not in ("cpu", "cuda", "xpu"):
+            raise ValueError("NIXL transport requires CPU, CUDA or XPU tensors")
         length = tensor.numel() * tensor.element_size()
         key = tensor.data_ptr(), length, str(tensor.device)
         if registration := self._registrations.get(key):
@@ -198,7 +198,7 @@ class NIXLTransport(Transport):
             tensor.data_ptr(),
             length,
             max(tensor.get_device(), 0),
-            "VRAM" if tensor.is_cuda else "DRAM",
+            "DRAM" if tensor.is_cpu else "VRAM",
         )
         self._registrations[key] = registration
         _live_transports.add(self)
@@ -216,7 +216,7 @@ class NIXLTransport(Transport):
                 return
             if any(
                 cast(NIXLMemoryView, view)._memory._registration is registration
-                for view in self._cuda_stream_views()
+                for view in self._stream_views()
             ):
                 raise RuntimeError(
                     "memory is retained by CUDA stream transfers or graphs"
@@ -448,7 +448,7 @@ class NIXLTransport(Transport):
             return list(self._pending.values())
 
     def close(self, *, timeout: float | None = None) -> None:
-        self._close_cuda_streams()
+        self._close_streams()
         timeout = self._timeout if timeout is None else timeout
         _validate_timeout(timeout)
         deadline = time.monotonic() + timeout
@@ -477,7 +477,7 @@ class NIXLTransport(Transport):
         Retry close after pending work completes. Native cleanup is not
         interruptible; peer access must already have been stopped externally.
         """
-        self._close_cuda_streams()
+        self._close_streams()
         timeout = self._timeout if timeout is None else timeout
         _validate_timeout(timeout)
         deadline = time.monotonic() + timeout
