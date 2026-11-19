@@ -79,35 +79,6 @@ ZE_STUB(
     ze_device_handle_t*)
 ZE_STUB(zeModuleBuildLogGetString, ze_module_build_log_handle_t, size_t*, char*)
 ZE_STUB(zeModuleBuildLogDestroy, ze_module_build_log_handle_t)
-ZE_STUB(
-    zeDriverGetExtensionFunctionAddress,
-    ze_driver_handle_t,
-    const char*,
-    void**)
-ZE_STUB(
-    zeEventPoolCreate,
-    ze_context_handle_t,
-    const ze_event_pool_desc_t*,
-    uint32_t,
-    ze_device_handle_t*,
-    ze_event_pool_handle_t*)
-ZE_STUB(zeEventPoolDestroy, ze_event_pool_handle_t)
-ZE_STUB(
-    zeEventCreate,
-    ze_event_pool_handle_t,
-    const ze_event_desc_t*,
-    ze_event_handle_t*)
-ZE_STUB(zeEventDestroy, ze_event_handle_t)
-ZE_STUB(zeEventHostSignal, ze_event_handle_t)
-ZE_STUB(
-    zeCommandListAppendWaitOnEvents,
-    ze_command_list_handle_t,
-    uint32_t,
-    ze_event_handle_t*)
-ZE_STUB(
-    zeCommandListAppendEventReset,
-    ze_command_list_handle_t,
-    ze_event_handle_t)
 
 #endif
 
