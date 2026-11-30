@@ -179,6 +179,49 @@ class ProcessGroupXCCL2Test(MultiProcContinuousTest):
 
     @requires_xccl()
     @skip_if_lt_x_gpu(2)
+    def test_all_to_all_zero_sized(self) -> None:
+        # All zero-sized inputs and outputs
+        inputs = [torch.empty(0, device=self.device) for _ in range(self.world_size)]
+        outputs = [torch.empty(0, device=self.device) for _ in range(self.world_size)]
+        dist.all_to_all(outputs, inputs)
+        for out in outputs:
+            self.assertEqual(out.numel(), 0)
+
+        # Mixed: the rank pair (src, dst) exchanges an empty tensor when
+        # src + dst is even (including the self copy), otherwise 2 elements.
+        def size(src: int, dst: int) -> int:
+            return 0 if (src + dst) % 2 == 0 else 2
+
+        def value(src: int, dst: int) -> float:
+            return float(src * self.world_size + dst)
+
+        r, n, dev = self.rank, self.world_size, self.device
+        inputs = [torch.full((size(r, d),), value(r, d), device=dev) for d in range(n)]
+        outputs = [torch.empty(size(s, r), device=dev) for s in range(n)]
+        dist.all_to_all(outputs, inputs)
+        for s, out in enumerate(outputs):
+            self.assertEqual(out, torch.full((size(s, r),), value(s, r), device=dev))
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_all_to_all_send_empty_recv_nonempty(self) -> None:
+        # Even ranks send only empty tensors but still receive non-empty
+        # tensors from odd ranks, so a peer's send and recv sizes differ.
+        def size(src: int, dst: int) -> int:
+            return 0 if src % 2 == 0 else 2
+
+        def value(src: int, dst: int) -> float:
+            return float(src * self.world_size + dst)
+
+        r, n, dev = self.rank, self.world_size, self.device
+        inputs = [torch.full((size(r, d),), value(r, d), device=dev) for d in range(n)]
+        outputs = [torch.empty(size(s, r), device=dev) for s in range(n)]
+        dist.all_to_all(outputs, inputs)
+        for s, out in enumerate(outputs):
+            self.assertEqual(out, torch.full((size(s, r),), value(s, r), device=dev))
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
     def test_barrier(self) -> None:
         # Bind this rank's device first (barrier has no tensor to infer it from).
         torch.xpu.set_device(self.rank)
