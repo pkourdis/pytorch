@@ -1566,35 +1566,35 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all(
       "XCCL groupStart failed in all_to_all");
 
   for (int i = 0; i < comm_size_; ++i) {
-    onecclResult_t result = xccl_api_->send(
+    onecclResult_t result_snd = xccl_api_->send(
         input_tensor_list[i].data_ptr(),
         input_tensor_list[i].numel(),
         getXcclDataType(input_tensor_list[i]),
         i,
         xccl_comm_,
         stream);
-    if (result != onecclSuccess) [[unlikely]] {
+    if (result_snd != onecclSuccess) [[unlikely]] {
       XCCL_CHECK_IGNORE(
           xccl_api_,
           xccl_api_->groupEnd(),
           "XCCL groupEnd failed during error cleanup after send failure in all_to_all");
       throw XCCLException(
-          *xccl_api_, "XCCL send failed in all_to_all", result);
+          *xccl_api_, "XCCL send failed in all_to_all", result_snd);
     }
 
-    onecclResult_t result = xccl_api_->recv(
+    onecclResult_t result_rcv = xccl_api_->recv(
         output_tensor_list[i].data_ptr(),
         output_tensor_list[i].numel(),
         getXcclDataType(output_tensor_list[i]),
         i,
         xccl_comm_,
         stream);
-    if (result != onecclSuccess) [[unlikely]] {
+    if (result_rcv != onecclSuccess) [[unlikely]] {
       XCCL_CHECK_IGNORE(
           xccl_api_,
           xccl_api_->groupEnd(),
           "XCCL groupEnd failed during error cleanup after recv failure in all_to_all");
-      throw XCCLException(*xccl_api_, "XCCL recv failed in all_to_all", result);
+      throw XCCLException(*xccl_api_, "XCCL recv failed in all_to_all", result_rcv);
     }
   }
 
