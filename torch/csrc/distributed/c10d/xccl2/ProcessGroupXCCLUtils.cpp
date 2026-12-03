@@ -300,6 +300,10 @@ void ProcessGroupXCCL::checkInitialized() const {
 }
 
 void ProcessGroupXCCL::checkAndAbortIfTimedOutOrError() {
+  if (getGraphCaptureMode()) {
+    return;
+  }
+
   // First, check work queue status
   checkWorkQueue();
 
@@ -339,11 +343,21 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::createWork(
   return work;
 }
 
+bool ProcessGroupXCCL::getGraphCaptureMode() {
+  return c10::xpu::getCurrentXPUStream(device_.index()).is_capturing();
+}
+
 void ProcessGroupXCCL::enqueueWork(
     const c10::intrusive_ptr<WorkXCCL>& work,
     c10::xpu::XPUStream stream) {
   if (coalescing_batch_) {
     coalescing_works_.push_back(work);
+  }
+
+  if (stream.is_capturing()) {
+    std::lock_guard<std::mutex> lock(graph_capture_work_mutex_);
+    graph_capture_work_refs_.push_back(work->state_);
+    return;
   }
   // Add work to stream's queue after events have been recorded
   workq_.enqueueWork(work, stream);

@@ -488,6 +488,7 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   void timeoutWatchdog() noexcept;
   void checkInitialized() const;
   void checkAndAbortIfTimedOutOrError();
+  bool getGraphCaptureMode();
   [[noreturn]] void throwAsyncError(bool abort_comm = true);
   void checkWorkQueue();
   void enqueueWork(
@@ -530,6 +531,9 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   const std::shared_ptr<XcclEventPool> event_pool_;
 
   WorkXCCLQueue workq_;
+
+  std::vector<std::shared_ptr<WorkXCCL::State>> graph_capture_work_refs_;
+  std::mutex graph_capture_work_mutex_;
 
   std::thread timeout_thread_;
   std::atomic<bool> shutdown_{false};
