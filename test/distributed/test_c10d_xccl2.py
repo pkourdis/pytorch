@@ -21,13 +21,16 @@ from torch.testing._internal.common_distributed import (
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     IS_FBCODE,
+    instantiate_parametrized_tests,
     IS_SANDCASTLE,
+    parametrize,
     run_tests,
     TEST_XPU,
     TestCase,
 )
 
 
+@instantiate_parametrized_tests
 class ProcessGroupXCCL2Test(MultiProcContinuousTest):
     hw_classification = HardwareClassification.XPU
 
@@ -224,6 +227,56 @@ class ProcessGroupXCCL2Test(MultiProcContinuousTest):
         # Bind this rank's device first (barrier has no tensor to infer it from).
         torch.xpu.set_device(self.rank)
         dist.barrier()  # should not hang or raise
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("async_op", [False, True])
+    def test_graph_capture_replay(self, async_op: bool) -> None:
+        torch.xpu.set_device(self.rank)
+        ws = self.world_size
+        inp = torch.ones(4 * ws, device=self.device)
+        ar = torch.empty(4 * ws, device=self.device)
+        ag = torch.empty(4 * ws * ws, device=self.device)
+        rs = torch.empty(4, device=self.device)
+
+        def collectives() -> None:
+            ar.copy_(inp)
+            works = [
+                dist.all_reduce(ar, async_op=async_op),
+                dist.all_gather_into_tensor(ag, inp, async_op=async_op),
+                dist.reduce_scatter_tensor(rs, inp, async_op=async_op),
+            ]
+            if async_op:
+                for work in works:
+                    work.wait()
+            dist.barrier()
+
+        stream = torch.xpu.Stream()
+        stream.wait_stream(torch.xpu.current_stream())
+        with torch.xpu.stream(stream):
+            collectives()
+        torch.xpu.synchronize()
+
+        graph = torch.xpu.XPUGraph()
+        with torch.xpu.graph(graph, stream=stream):
+            collectives()
+
+        try:
+            for i in range(20):
+                inp.fill_(float(self.rank + i))
+                graph.replay()
+                torch.xpu.synchronize()
+                total = float(sum(range(ws)) + ws * i)
+                self.assertEqual(ar, torch.full_like(ar, total))
+                self.assertEqual(rs, torch.full_like(rs, total))
+                self.assertEqual(
+                    ag,
+                    torch.arange(ws, dtype=ag.dtype, device=self.device)
+                    .add_(i)
+                    .repeat_interleave(4 * ws),
+                )
+        finally:
+            graph.reset()
 
     @requires_xccl()
     @skip_if_lt_x_gpu(2)
