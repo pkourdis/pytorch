@@ -112,6 +112,10 @@ class WorkXCCL : public c10d::Work {
   std::exception_ptr exception() const override;
   bool wait(std::chrono::milliseconds timeout = kNoTimeout) override;
   void synchronize() override;
+  // The base implementation uses the CUDA-only StreamBlock registry.
+  void blockCurrentStream() override {
+    synchronize();
+  }
   std::vector<at::Tensor> result() override;
   c10::intrusive_ptr<c10::ivalue::Future> getFuture() override;
   float getDuration() const override;
