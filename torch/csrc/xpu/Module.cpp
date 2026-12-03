@@ -17,6 +17,10 @@
 #include <torch/csrc/xpu/XPUPluggableAllocator.h>
 #include <torch/csrc/xpu/memory_snapshot.h>
 
+#include <sycl/ext/oneapi/experimental/enqueue_functions.hpp>
+
+#include <atomic>
+
 using namespace torch;
 
 // XPU management methods
@@ -921,9 +925,59 @@ PyMethodDef* THXPModule_methods() {
 
 namespace torch::xpu {
 
+// Order host work on a stream (used by torch.distributed._transport stream
+// transfers): a SYCL host task calls host_fn when the stream reaches it, then
+// blocks until *flag is set and resets it, so later stream work waits for the
+// host work and the task re-arms on every graph replay.
+static void registerXpuHostTask(PyObject* module) {
+  namespace syclex = sycl::ext::oneapi::experimental;
+  auto m = py::handle(module).cast<py::module>();
+  m.def(
+      "_xpu_enqueueHostTask",
+      [](int64_t stream_id,
+         c10::DeviceIndex device_index,
+         int64_t device_type,
+         uintptr_t host_fn,
+         uintptr_t flag) {
+        auto stream = at::xpu::XPUStream::unpack3(
+            stream_id, device_index, static_cast<c10::DeviceType>(device_type));
+        auto& queue = stream.queue();
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto fn = reinterpret_cast<void (*)(void*)>(host_fn);
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto* done = reinterpret_cast<uint32_t*>(flag);
+        auto task = [fn, done] {
+          fn(nullptr);
+          std::atomic_ref<uint32_t> ready(*done);
+          ready.wait(0, std::memory_order_acquire);
+          ready.store(0, std::memory_order_relaxed);
+        };
+        // Graph capture (native recording) only accepts the enqueue-functions
+        // host task, which waits in the device queue: meanwhile other queues in
+        // the process stall, and with copy offload a later small copy can
+        // deadlock a UCX ze_ipc transfer on the copy engine. Eagerly,
+        // handler::host_task avoids both, since the runtime holds later
+        // commands on the host until the task returns.
+        // TODO(<JIRA-ID>): use syclex::host_task in both cases once the SYCL
+        // runtime no longer blocks other queues while one waits.
+        if (queue.ext_oneapi_get_state() == syclex::queue_state::recording) {
+          syclex::host_task(queue, task);
+        } else {
+          queue.submit([&](sycl::handler& cgh) { cgh.host_task(task); });
+        }
+      });
+  m.def("_xpu_signalHostTask", [](uintptr_t flag) {
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    std::atomic_ref<uint32_t> ready(*reinterpret_cast<uint32_t*>(flag));
+    ready.store(1, std::memory_order_release);
+    ready.notify_all();
+  });
+}
+
 void initModule(PyObject* module) {
   registerXpuDeviceProperties(module);
   registerXpuPluggableAllocator(module);
+  registerXpuHostTask(module);
   initXpuMethodBindings(module);
 }
 
