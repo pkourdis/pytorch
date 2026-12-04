@@ -381,6 +381,10 @@ void ProcessGroupXCCL::deregister_address(void* addr) {
   memoryRegistrationHandles_.erase(it);
 }
 
+void ProcessGroupXCCL::enableCollectivesTiming() {
+  event_pool_->enableTiming();
+}
+
 void ProcessGroupXCCL::attachMemoryHook() {
   XCCLCachingAllocatorHook::getInstance().registerComm(this);
 }
