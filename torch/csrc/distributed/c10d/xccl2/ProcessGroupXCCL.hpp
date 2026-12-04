@@ -232,6 +232,10 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   uint64_t getSequenceNumberForGroup() override {
     return sequence_number_;
   }
+  void enableCollectivesTiming() override;
+  bool collectivesTimingEnabled() const override {
+    return event_pool_->timingEnabled();
+  }
   void shutdown() override;
   void abort() override;
   ::c10d::ErrorType getError() override;
