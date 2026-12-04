@@ -31,13 +31,11 @@ from torch.testing._internal.common_utils import (
 class ProcessGroupXCCL2Test(MultiProcContinuousTest):
     hw_classification = HardwareClassification.XPU
 
-    @classmethod
-    def backend_str(cls) -> str:
-        return "xccl2"
+    device_type = "xpu"
 
     @classmethod
-    def device_type(cls) -> str:
-        return "xpu"
+    def backend_str(cls, device=None) -> str:
+        return "xccl2"
 
     @property
     def device(self) -> torch.device:
@@ -424,13 +422,11 @@ class ProcessGroupXCCL2WorkLifetimeTest(MultiProcessTestCase):
 class _ProcessGroupXCCL2OptionsTest(MultiProcContinuousTest):
     """Base for groups initialized with backend specific options."""
 
-    @classmethod
-    def backend_str(cls) -> str:
-        return "xccl2"
+    device_type = "xpu"
 
     @classmethod
-    def device_type(cls) -> str:
-        return "xpu"
+    def backend_str(cls, device=None) -> str:
+        return "xccl2"
 
     @property
     def device(self) -> torch.device:
