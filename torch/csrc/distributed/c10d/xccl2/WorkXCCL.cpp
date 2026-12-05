@@ -298,7 +298,7 @@ void WorkXCCL::synchronizeInternal() {
   // Synchronous barrier: host-block until prior current-stream work completes.
   // Callers use barrier() to flush async device work, which a stream-ordered
   // wait alone would not do.
-  if (hostBlocking_) {
+  if (hostBlocking_ && !current_stream.is_capturing()) {
     current_stream.synchronize();
   }
 
