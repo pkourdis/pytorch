@@ -53,9 +53,15 @@ onecclDataType_t getXcclDataTypeInternal(const at::Tensor& tensor) {
       return onecclInt8;
     case at::ScalarType::Byte:
     case at::ScalarType::Bool:
+    // Moved as raw bytes; getXcclReduceOp rejects reducing them.
+    case at::ScalarType::Float8_e5m2:
+    case at::ScalarType::Float8_e4m3fn:
+    case at::ScalarType::Float8_e5m2fnuz:
+    case at::ScalarType::Float8_e4m3fnuz:
+    case at::ScalarType::Float8_e8m0fnu:
+    case at::ScalarType::Float4_e2m1fn_x2:
       return onecclUint8;
     default:
-      // TODO: Add Float8 datatype handling
       TORCH_CHECK(
           false,
           "Unsupported tensor data type for XCCL: ",
@@ -162,6 +168,12 @@ ProcessGroupXCCL::RedOpRAII ProcessGroupXCCL::getXcclReduceOp(
     const ::c10d::ReduceOp& op,
     onecclComm_t comm,
     const at::Tensor& tensor) {
+  TORCH_CHECK(
+      !isFloat8Type(tensor.scalar_type()),
+      "Unsupported Float8 type for XCCL reduction");
+  TORCH_CHECK(
+      tensor.scalar_type() != at::ScalarType::Float4_e2m1fn_x2,
+      "Unsupported Float4 type for XCCL reduction");
   // Bool is sent as uint8, so a plain SUM would add bytes; MAX is logical OR.
   if (tensor.scalar_type() == at::kBool) {
     if (op == ::c10d::ReduceOp::SUM) {
