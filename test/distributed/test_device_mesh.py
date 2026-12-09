@@ -209,6 +209,17 @@ class DeviceMeshTest(DTensorTestBase):
         self.assertTrue(is_initialized())
         self.destroy_pg(self.rank)
 
+    @unittest.skipUnless(
+        TEST_XPU, "xccl-legacy is the only legacy accelerator backend left in OSS"
+    )
+    @with_comms(backend="xccl-legacy")
+    def test_2d_mesh_non_eager_init_subgroup(self):
+        mesh_shape = (2, self.world_size // 2)
+        mesh_2d = init_device_mesh(self.device_type, mesh_shape)
+
+        self.assertEqual(mesh_2d.get_group(0).bound_device_id, None)
+        self.assertEqual(mesh_2d.get_group(1).bound_device_id, None)
+
     # TODO: need to refactor the other tests in this file to test both
     # eager_init=True and eager_init=False scenarios.
     @with_comms(eager_init=True)
