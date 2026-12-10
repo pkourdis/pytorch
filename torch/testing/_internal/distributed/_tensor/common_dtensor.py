@@ -823,6 +823,7 @@ class DTensorTestBase(DTensorTestMixin, MultiProcessTestCase):
             "cuda:ncclx",
             "hccl",
             "xccl",
+            "xccl-legacy",
             "fake",
             "cpu:gloo,xpu:xccl",
         ]:
