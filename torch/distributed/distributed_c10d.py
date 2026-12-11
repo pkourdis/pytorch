@@ -306,6 +306,13 @@ try:
 except ImportError:
     pass
 
+# The legacy ProcessGroupXCCL ("xccl-legacy") backs the default "xccl" backend
+# unless TORCH_DIST_USE_XCCL2=1 routes it to ProcessGroupXCCL2; see
+# _register_builtin_xccl_backend.
+_XCCL_LEGACY_AVAILABLE = (
+    _XCCL_AVAILABLE and os.environ.get("TORCH_DIST_USE_XCCL2") != "1"
+)
+
 
 if TYPE_CHECKING:
     from torch._C._distributed_c10d import (  # noqa: TC004
