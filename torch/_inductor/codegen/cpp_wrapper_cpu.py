@@ -3355,10 +3355,14 @@ class CppWrapperCpu(PythonWrapperCodegen):
                         a.node.expr if isinstance(a, torch.SymInt) else a for a in arg
                     ]
                     new_int_args.extend([cexpr(expr) for expr in expressions])
-                # List[Scalar]
-                elif isinstance(arg_type.getElementType(), torch.NumberType):
-                    # Only treat int Scalar as dynamic
-                    is_int_type = [isinstance(a, int) for a in arg]
+                # List[Scalar] or List[Optional[Scalar]]
+                elif arg_type.getElementType() in (
+                    torch.NumberType.get(),
+                    torch.OptionalType(torch.NumberType.get()),
+                ):
+                    # Only treat int Scalar as dynamic. `bool` is an int
+                    # subclass but is serialized as_bools and prefilled statically.
+                    is_int_type = [type(a) is int for a in arg]
                     if any(is_int_type):
                         if not all(is_int_type):
                             raise AssertionError(
