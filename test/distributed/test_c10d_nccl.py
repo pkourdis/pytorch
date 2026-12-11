@@ -36,11 +36,16 @@ if not c10d.is_available() or not (
     print("c10d NCCL/XCCL not available, skipping tests", file=sys.stderr)
     sys.exit(0)
 
-# On CUDA most tests target the legacy backend (fbcode-only); XPU uses xccl.
+# Most tests target the legacy backend: nccl-legacy on CUDA (fbcode-only) and
+# xccl-legacy on XPU. Without it (nccl2 / xccl2 as the default backend) only the
+# default-backend tests run.
 _acc = torch.accelerator.current_accelerator(True)
-_NCCL_LEGACY_MISSING = (
-    _acc is None or _acc.type == "cuda"
-) and not c10d.distributed_c10d._NCCL_LEGACY_AVAILABLE
+if _acc is not None and _acc.type == "xpu":
+    _BACKEND_LEGACY_MISSING = not c10d.distributed_c10d._XCCL_LEGACY_AVAILABLE
+else:
+    _BACKEND_LEGACY_MISSING = (
+        _acc is None or _acc.type == "cuda"
+    ) and not c10d.distributed_c10d._NCCL_LEGACY_AVAILABLE
 
 
 import test_c10d_common
@@ -132,14 +137,16 @@ BFLOAT16_AVAILABLE = (
     torch.cuda.is_available()
     and (torch.version.cuda is not None or torch.version.hip is not None)
 ) or torch.xpu.is_available()
-NCCL_BACKEND = "nccl-legacy"
+BACKEND = "nccl-legacy"
 
 device_type = (
     acc.type if (acc := torch.accelerator.current_accelerator(True)) else "cpu"
 )
 device_module = torch.get_device_module(device_type)
-if device_type != "cuda":
-    NCCL_BACKEND = dist.get_default_backend_for_device(device_type)
+if device_type == "xpu":
+    BACKEND = "xccl-legacy"
+elif device_type != "cuda":
+    BACKEND = dist.get_default_backend_for_device(device_type)
 BACKEND_ENV_PREFIX = ""
 FR_ENV_PREFIX = ""
 EVENT_CACHE_ENV = ""
@@ -157,10 +164,9 @@ def _pg_options():
     # is_high_priority_stream and _timeout. Only the NCCL one has .config.
     if device_type != "xpu":
         return c10d.ProcessGroupNCCL.Options()
-    # TORCH_DIST_USE_XCCL2=1 routes the "xccl" backend to ProcessGroupXCCL2.
-    use_xccl2 = os.environ.get("TORCH_DIST_USE_XCCL2") == "1"
-    pg_cls = c10d.ProcessGroupXCCL2 if use_xccl2 else c10d.ProcessGroupXCCL
-    return pg_cls.Options()
+    if c10d.distributed_c10d._XCCL_LEGACY_AVAILABLE:
+        return c10d.ProcessGroupXCCL.Options()
+    return c10d.ProcessGroupXCCL2.Options()
 
 
 COLL_PREFIX = "xccl" if device_type == "xpu" else "nccl"
@@ -294,7 +300,7 @@ class RendezvousEnvTest(TestCase):
                 with self.assertRaisesRegex(ValueError, "WORLD_SIZE expected"):
                     gen = c10d.rendezvous("env://")
                     next(gen)
-                c10d.init_process_group(backend=NCCL_BACKEND, world_size=1)
+                c10d.init_process_group(backend=BACKEND, world_size=1)
                 self.assertEqual(c10d.get_rank(), 0)
                 self.assertEqual(c10d.get_world_size(), 1)
                 c10d.destroy_process_group()
@@ -304,7 +310,7 @@ class RendezvousEnvTest(TestCase):
                 with self.assertRaisesRegex(ValueError, "RANK expected"):
                     gen = c10d.rendezvous("env://")
                     next(gen)
-                c10d.init_process_group(backend=NCCL_BACKEND, rank=0)
+                c10d.init_process_group(backend=BACKEND, rank=0)
                 self.assertEqual(c10d.get_rank(), 0)
                 self.assertEqual(c10d.get_world_size(), 1)
                 c10d.destroy_process_group()
@@ -312,13 +318,13 @@ class RendezvousEnvTest(TestCase):
             with Env(withouts(vars, ["RANK", "WORLD_SIZE"])):
                 self.assertEqual(None, os.environ.get("RANK"))
                 self.assertEqual(None, os.environ.get("WORLD_SIZE"))
-                c10d.init_process_group(backend=NCCL_BACKEND, rank=0, world_size=1)
+                c10d.init_process_group(backend=BACKEND, rank=0, world_size=1)
                 self.assertEqual(c10d.get_rank(), 0)
                 self.assertEqual(c10d.get_world_size(), 1)
                 c10d.destroy_process_group()
 
             with Env(vars):
-                c10d.init_process_group(backend=NCCL_BACKEND)
+                c10d.init_process_group(backend=BACKEND)
                 self.assertEqual(c10d.get_rank(), 0)
                 self.assertEqual(c10d.get_world_size(), 1)
                 c10d.destroy_process_group()
@@ -368,7 +374,7 @@ class TimeoutTest(test_c10d_common.AbstractTimeoutTest, TestCase):
         not TEST_ACCELERATOR, "No accelerator available, skipping test"
     )
     def test_default_store_timeout_nccl(self):
-        self._test_default_store_timeout(NCCL_BACKEND)
+        self._test_default_store_timeout(BACKEND)
 
 
 class ProcessGroupNCCLNoGPUTest(TestCase):
@@ -440,7 +446,7 @@ class ProcessGroupNCCLInitTest(MultiProcessTestCase):
     @skip_if_lt_x_gpu(1)
     def test_scalable_init(self):
         os.environ["TORCH_NCCL_RANKS_PER_ROOT"] = "1"
-        self._init_process_group(backend=NCCL_BACKEND, device_id=self.device)
+        self._init_process_group(backend=BACKEND, device_id=self.device)
         x = torch.empty(1, device=self.device)
         c10d.all_reduce(x)
         os.environ["TORCH_NCCL_RANKS_PER_ROOT"] = "0"
@@ -452,7 +458,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     def _create_process_group_nccl(self, store, opts, device_id=None):
         # create nccl processgroup with opts
         c10d.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -513,7 +519,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     @property
     def rank_to_GPU(self):
         # return rank to GPU map
-        return init_multigpu_helper(self.world_size, NCCL_BACKEND)
+        return init_multigpu_helper(self.world_size, BACKEND)
 
     @property
     def destroy_pg_upon_exit(self) -> bool:
@@ -591,7 +597,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
             f"{device_type}:{self.rank % device_module.device_count()}"
         )
         c10d.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -619,7 +625,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
         # initialize pg for the first time
         c10d.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -636,7 +642,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
         # re-initialize pg
         c10d.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=new_store,
@@ -765,7 +771,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(f"{device_type}:{self.rank:d}")
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             store=store,
             rank=self.rank,
             world_size=self.world_size,
@@ -793,7 +799,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         os.environ[f"{BACKEND_ENV_PREFIX}_NAN_CHECK"] = "1"
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             store=store,
             rank=self.rank,
             world_size=self.world_size,
@@ -813,7 +819,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     def test_gather_single(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             store=store,
             rank=self.rank,
             world_size=self.world_size,
@@ -976,7 +982,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(f"{device_type}:{self.rank:d}")
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             store=store,
             rank=self.rank,
             world_size=self.world_size,
@@ -1003,7 +1009,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(f"{device_type}:{self.rank:d}")
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             store=store,
             rank=self.rank,
             world_size=self.world_size,
@@ -1138,7 +1144,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         # e.g., self.file_name = tempfile.NamedTemporaryFile(delete=False).name
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             rank=self.rank,
             world_size=self.world_size,
             store=store,
@@ -1166,7 +1172,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
         store = c10d.FileStore(self.file_name, self.world_size)
         base_opts = dict(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             store=store,
             rank=self.rank,
             world_size=self.world_size,
@@ -1207,7 +1213,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
-    @parametrize("backend", [None, NCCL_BACKEND])
+    @parametrize("backend", [None, BACKEND])
     def test_set_nccl_pg_timeout(self, backend):
         store = c10d.FileStore(self.file_name, self.world_size)
         opts = dict(
@@ -1236,7 +1242,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
-    @parametrize("backend", [None, NCCL_BACKEND])
+    @parametrize("backend", [None, BACKEND])
     @xfailIf(TEST_XPU)  # XCCL Work does not support getTimeout: #torch-xpu-ops/5385
     def test_extend_nccl_pg_timeout(self, backend):
         device_module.set_device(self.rank)
@@ -1302,7 +1308,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
             f"{device_type}:{self.rank % device_module.device_count()}"
         )
         c10d.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -1472,7 +1478,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         device = torch.device(f"{device_type}:{self.rank}")
         # (1) burn local_id_ == 0 on an unrelated nccl pg.
         c10d.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=c10d.PrefixStore("prior", store),
@@ -1480,7 +1486,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         dist.destroy_process_group()
         # (2) the real default pg -> global_ranks_in_group empty.
         c10d.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=c10d.PrefixStore("world", store),
@@ -1512,7 +1518,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         # pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
         # create nccl processgroup with opts
         c10d.init_process_group(
-            f"cpu:gloo,{device_type}:{NCCL_BACKEND}",
+            f"cpu:gloo,{device_type}:{BACKEND}",
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -1592,7 +1598,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(f"{device_type}:{self.rank}")
         c10d.init_process_group(
-            f"cpu:gloo,{device_type}:{NCCL_BACKEND}",
+            f"cpu:gloo,{device_type}:{BACKEND}",
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -1603,7 +1609,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         cuda_backend = pg._get_backend(torch.device(device_type))
 
         subg_ranks = [0, 1]
-        ng = c10d.split_group(pg, [subg_ranks], backend=f"{device_type}:{NCCL_BACKEND}")
+        ng = c10d.split_group(pg, [subg_ranks], backend=f"{device_type}:{BACKEND}")
         if self.rank in subg_ranks:
             self.assertIsNotNone(ng)
             ng_cuda = ng._get_backend(torch.device(device_type))
@@ -1613,7 +1619,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
                 ng._get_backend(torch.device("cpu"))
             self.assertEqual(
                 c10d.distributed_c10d._world.pg_backend_config[ng],
-                f"{device_type}:{NCCL_BACKEND}",
+                f"{device_type}:{BACKEND}",
             )
 
             cuda_tensor = torch.full((1,), self.rank).to(device)
@@ -1646,7 +1652,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(f"{device_type}:{self.rank}")
         c10d.init_process_group(
-            f"cpu:gloo,{device_type}:{NCCL_BACKEND}",
+            f"cpu:gloo,{device_type}:{BACKEND}",
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -1744,7 +1750,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
             f"{device_type}:{self.rank % device_module.device_count()}"
         )
         c10d.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -2178,7 +2184,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         store = c10d.FileStore(self.file_name + f"_{test_suffix}", world_size)
         device = torch.device(f"{device_type}:{self.rank}")
         c10d.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=world_size,
             rank=self.rank,
             store=store,
@@ -2514,7 +2520,7 @@ class DistributedDataParallelTest(
     def _get_process_group(self):
         store = self._get_store()
         c10d.init_process_group(
-            NCCL_BACKEND, store=store, rank=self.rank, world_size=self.world_size
+            BACKEND, store=store, rank=self.rank, world_size=self.world_size
         )
         return c10d.distributed_c10d._get_default_group()
 
@@ -3043,7 +3049,7 @@ class DistributedDataParallelTest(
         """
         device_module.set_device(self.rank)
         dist.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             init_method=f"file://{self.file_name}",
@@ -3410,7 +3416,7 @@ class DistributedDataParallelTest(
 
         store = c10d.FileStore(recovery_filename, self.world_size)
         c10d.init_process_group(
-            NCCL_BACKEND, store=store, rank=self.rank, world_size=self.world_size
+            BACKEND, store=store, rank=self.rank, world_size=self.world_size
         )
         process_group = c10d.distributed_c10d._get_default_group()
         ddp = DistributedDataParallel(
@@ -3432,7 +3438,7 @@ class DistributedDataParallelTest(
     @skip_if_lt_x_gpu(2)
     def test_pass_default_pg(self):
         dist.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             init_method=f"file://{self.file_name}",
             world_size=self.world_size,
             rank=self.rank,
@@ -3988,7 +3994,7 @@ class DistributedDataParallelTest(
         """
         store = c10d.FileStore(self.file_name, self.world_size)
         process_group = dist.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -4215,7 +4221,7 @@ class WorkHookTest(MultiProcessTestCase):
     def _get_process_group(self):
         store = self._get_store()
         c10d.init_process_group(
-            NCCL_BACKEND, store=store, rank=self.rank, world_size=self.world_size
+            BACKEND, store=store, rank=self.rank, world_size=self.world_size
         )
         return c10d.distributed_c10d._get_default_group()
 
@@ -4653,7 +4659,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
         )
         # initialize pg for the first time
         c10d.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             timeout=timedelta(seconds=2),
             world_size=self.world_size,
             rank=self.rank,
@@ -4694,7 +4700,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
         new_store = c10d.FileStore(new_file_name, self.world_size)
         # re-initialize pg
         c10d.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=new_store,
@@ -4780,7 +4786,7 @@ class NcclUserBufferRegistrationTest(MultiProcessTestCase):
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(f"{device_type}:{self.rank}")
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             rank=self.rank,
             world_size=self.world_size,
             store=store,
@@ -4834,7 +4840,7 @@ class NcclUserBufferRegistrationTest(MultiProcessTestCase):
         with device_module.device(device):
             # Eager init the nccl comm so that we don't implicitly create one during register_mem_pool
             c10d.init_process_group(
-                backend=NCCL_BACKEND,
+                backend=BACKEND,
                 rank=self.rank,
                 world_size=self.world_size,
                 store=store,
@@ -4967,7 +4973,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     def test_broadcast_coalesced_nccl(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             store=store,
             rank=self.rank,
             world_size=self.world_size,
@@ -4983,7 +4989,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     def test_coalesced_manager_op_integrity(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             store=store,
             rank=self.rank,
             world_size=self.world_size,
@@ -5041,7 +5047,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         os.environ["TEST_INTRA_NODE_COMM"] = "1"
         device_module.set_device(self.rank)
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             rank=self.rank,
             world_size=self.world_size,
             store=store,
@@ -5104,7 +5110,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         store = c10d.FileStore(self.file_name, self.world_size)
         device_module.set_device(self.rank)
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             store=store,
             rank=self.rank,
             world_size=self.world_size,
@@ -5126,7 +5132,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         store = c10d.FileStore(self.file_name, self.world_size)
         # Test init_process_group accepts options
         dist.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -5268,7 +5274,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         with tempfile.NamedTemporaryFile() as nccl_debug_file:
             os.environ["NCCL_DEBUG_FILE"] = nccl_debug_file.name
             dist.init_process_group(
-                NCCL_BACKEND, world_size=self.world_size, rank=self.rank, store=store
+                BACKEND, world_size=self.world_size, rank=self.rank, store=store
             )
             pg = c10d.new_group([0, 1], group_desc="test_desc")
             t = torch.tensor([self.rank + 1] * 10).to(f"{device_type}:{self.rank}")
@@ -5332,7 +5338,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     def test_nccl_barrier(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             rank=self.rank,
             world_size=self.world_size,
             store=store,
@@ -5372,7 +5378,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     def test_nccl_barrier_device_ids(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             rank=self.rank,
             world_size=self.world_size,
             store=store,
@@ -5387,7 +5393,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         # even with unwaited tensors
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             rank=self.rank,
             world_size=self.world_size,
             store=store,
@@ -5425,7 +5431,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         # output tensor of non-functional collective
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             rank=self.rank,
             world_size=self.world_size,
             store=store,
@@ -5468,41 +5474,41 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     @skip_if_lt_x_gpu(2)
     @with_dist_debug_levels(levels=["DETAIL"])
     def test_nccl_warn_not_in_group_debug_detail(self):
-        self._test_warn_not_in_group(backend=NCCL_BACKEND)
+        self._test_warn_not_in_group(backend=BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
     @with_dist_debug_levels(levels=["INFO"])
     def test_nccl_warn_not_in_group_debug_info(self):
-        self._test_warn_not_in_group(backend=NCCL_BACKEND)
+        self._test_warn_not_in_group(backend=BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
     @with_dist_debug_levels(levels=["OFF"])
     def test_nccl_warn_not_in_group_debug_off(self):
-        self._test_warn_not_in_group(backend=NCCL_BACKEND)
+        self._test_warn_not_in_group(backend=BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
     def test_nncl_rank_membership(self):
-        self._test_rank_membership(backend=NCCL_BACKEND)
+        self._test_rank_membership(backend=BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
     def test_tensor_dtype_mismatch(self):
-        self._test_tensor_dtype_mismatch(backend=NCCL_BACKEND)
+        self._test_tensor_dtype_mismatch(backend=BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
     def test_tensor_dtype_complex(self):
-        self._test_tensor_dtype_complex(backend=NCCL_BACKEND)
+        self._test_tensor_dtype_complex(backend=BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
     def test_reduce_scatter_base_k(self):
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -5520,7 +5526,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     def test_reduce_scatter_tensor_coalesced(self):
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -5539,7 +5545,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     def test_profiler_nccl_annotations_on_gpu_kernels(self, use_python_export):
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
-            backend=NCCL_BACKEND,
+            backend=BACKEND,
             store=store,
             rank=self.rank,
             world_size=self.world_size,
@@ -5636,7 +5642,7 @@ class NcclProcessGroupWithDispatchedCollectivesTests(
     def test_allgather_base(self):
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -5656,7 +5662,7 @@ class NcclProcessGroupWithDispatchedCollectivesTests(
             self.skipTest("FP8 reduction support begins with sm90 capable devices")
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -5697,22 +5703,22 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
     def test_new_group_local_sync(self):
-        self._test_new_group_local_sync(backend=NCCL_BACKEND)
+        self._test_new_group_local_sync(backend=BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
     def test_new_group_local_sync_sanity_check(self):
-        self._test_new_group_local_sync_sanity_check(backend=NCCL_BACKEND)
+        self._test_new_group_local_sync_sanity_check(backend=BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
     def test_new_group_local_sync_duplicated_pg(self):
-        self._test_new_group_local_sync_duplicate_pg(backend=NCCL_BACKEND)
+        self._test_new_group_local_sync_duplicate_pg(backend=BACKEND)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
     def test_new_group_ordered(self):
-        self._test_new_group_ordered(backend=NCCL_BACKEND)
+        self._test_new_group_ordered(backend=BACKEND)
 
     def _init_two_pg2_subgroups(self, world_size: int = 4):
         if world_size != 4:
@@ -5721,7 +5727,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
             )
         store = c10d.FileStore(self.file_name, world_size)
         c10d.init_process_group(
-            backend=NCCL_BACKEND, store=store, rank=self.rank, world_size=world_size
+            backend=BACKEND, store=store, rank=self.rank, world_size=world_size
         )
         # every rank creates the same sub groups
         # including unused sub groups in the current rank
@@ -6106,7 +6112,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
             self.skipTest("FP8 broadcast natively supported on sm90+")
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -6172,7 +6178,7 @@ class SparseCollective(MultiProcessTestCase):
     def test_ddp_set_sparse_metadata(self):
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -6240,7 +6246,7 @@ class ProcessGroupNCCLOneRankTest(MultiProcessTestCase):
 
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -6335,7 +6341,7 @@ class NCCLTraceTestBase(MultiProcessTestCase):
     def _create_process_group_nccl(self):
         store = dist.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
-            NCCL_BACKEND, world_size=self.world_size, rank=self.rank, store=store
+            BACKEND, world_size=self.world_size, rank=self.rank, store=store
         )
         pg = c10d.distributed_c10d._get_default_group()
         return pg
@@ -6356,7 +6362,7 @@ class NCCLTraceTestBase(MultiProcessTestCase):
     @property
     def rank_to_GPU(self):
         # return rank to GPU map
-        return init_multigpu_helper(self.world_size, NCCL_BACKEND)
+        return init_multigpu_helper(self.world_size, BACKEND)
 
     def _trace_basename(self):
         # we pass the base to the env, and the dump util will append rank
@@ -6502,11 +6508,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         f.wait()
         device_module.synchronize(device=device)
         pg._wait_for_pending_works()
-        t = pickle.loads(
-            torch._C._distributed_c10d._dump_nccl_trace(
-                includeCollectives=include_collectives
-            )
-        )
+        t = pickle.loads(_dump_fr_trace(includeCollectives=include_collectives))
         self._verify_trace(
             t,
             include_collectives=include_collectives,
@@ -6533,13 +6535,13 @@ class NCCLTraceTest(NCCLTraceTestBase):
         f.wait()
         device_module.synchronize(device=device)
         pg._wait_for_pending_works()
-        torch._C._distributed_c10d._reset_fr_recording_nccl()
+        _reset_fr_recording()
         for _ in range(4):
             f = pg.allreduce(a)
         f.wait()
         device_module.synchronize(device=device)
         pg._wait_for_pending_works()
-        t = pickle.loads(torch._C._distributed_c10d._dump_nccl_trace())
+        t = pickle.loads(_dump_fr_trace())
         self.assertEqual(len(t["entries"]), 4)
         dist.destroy_process_group()
 
@@ -7775,7 +7777,7 @@ class NCCLTraceTestDumpOnTimeoutBase(NCCLTraceTestBase):
     def _create_process_group_nccl(self):
         store = dist.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -7978,7 +7980,7 @@ class ProcessGroupNCCLLargerScaleTest(MultiProcessTestCase):
     def _create_process_group_nccl(self, store, opts, device_id=None):
         # create nccl processgroup with opts
         c10d.init_process_group(
-            NCCL_BACKEND,
+            BACKEND,
             world_size=self.world_size,
             rank=self.rank,
             store=store,
@@ -8014,7 +8016,7 @@ class ProcessGroupNCCLLargerScaleTest(MultiProcessTestCase):
     @property
     def rank_to_GPU(self):
         # return rank to GPU map
-        return init_multigpu_helper(self.world_size, NCCL_BACKEND)
+        return init_multigpu_helper(self.world_size, BACKEND)
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
     @skip_if_lt_x_gpu(8)
@@ -8217,11 +8219,11 @@ class CollectiveAnnotationTest(MultiProcContinuousTest):
             self.assertEqual(kernel["args"]["In msg nelems"], 1024)
 
 
-# Without nccl-legacy only the tests using the default nccl backend run. The
-# rest are hidden rather than skipped so run_test.py --subprocess does not spawn
-# a process per skipped test. CollectiveAnnotationTest is excluded: its worker
-# exits with 1 under nccl2.
-if _NCCL_LEGACY_MISSING:
+# Without nccl-legacy (CUDA), or with xccl2 as the default xccl (XPU), only the
+# tests using the default backend run. The rest are hidden rather than skipped
+# so run_test.py --subprocess does not spawn a process per skipped test.
+# CollectiveAnnotationTest is excluded: its worker exits with 1 under nccl2.
+if _BACKEND_LEGACY_MISSING:
     _DEFAULT_BACKEND_TESTS = {
         "test_init_wo_backend_str",
         "test_init_with_idx",
