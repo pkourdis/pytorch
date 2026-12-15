@@ -58,6 +58,11 @@ struct BlockPool {
 
 struct ExpandableSegment;
 
+// Segment creation order, reported in snapshots so that collective MemPool
+// registration (e.g. symmetric windows) can walk segments in the same order on
+// every rank. Mirrors the CUDA allocator.
+std::atomic<int32_t> registration_counter_global{-1};
+
 struct Block {
   DeviceIndex device;
   sycl::queue* queue{nullptr}; // underlying queue of the allocation stream
@@ -79,6 +84,7 @@ struct Block {
   // allocated (e.g., via sycl::aligned_alloc_device and map).
   std::shared_ptr<GatheredContext> context_when_segment_allocated;
   ExpandableSegment* expandable_segment{nullptr}; // owning expandable segment
+  int32_t registration_counter{-1}; // creation order of the owning segment
 
   Block(
       DeviceIndex device,
@@ -122,6 +128,9 @@ bool BlockComparatorSize::operator()(const Block* a, const Block* b) const {
   }
   if (a->size != b->size) {
     return a->size < b->size;
+  }
+  if (a->registration_counter != b->registration_counter) {
+    return a->registration_counter < b->registration_counter;
   }
   return std::less<>{}(a->ptr, b->ptr);
 }
@@ -984,6 +993,8 @@ class DeviceCachingAllocator {
     Block* candidate = new Block(device, queue, es->size(), pool, es->ptr());
     candidate->mapped = false;
     candidate->expandable_segment = es;
+    candidate->registration_counter =
+        registration_counter_global.fetch_add(1, std::memory_order_relaxed) + 1;
     pool->unmapped.insert(candidate);
     return candidate;
   }
@@ -1019,6 +1030,7 @@ class DeviceCachingAllocator {
           static_cast<char*>(to_map->ptr) + mapped_range.size);
       remaining->mapped = false;
       remaining->expandable_segment = to_map->expandable_segment;
+      remaining->registration_counter = to_map->registration_counter;
       remaining->splice(to_map, to_map->next);
       pool.unmapped.insert(remaining);
       to_map->size = mapped_range.size;
@@ -1174,6 +1186,8 @@ class DeviceCachingAllocator {
       p.pool->owner_PrivatePool->allocation_count++;
     }
     p.block = new Block(p.device(), p.queue(), size, p.pool, ptr);
+    p.block->registration_counter =
+        registration_counter_global.fetch_add(1, std::memory_order_relaxed) + 1;
     for_each_selected_stat_type(p.stat_types, [&](size_t stat_type) {
       stats.segment[stat_type].increase(1);
       stats.reserved_bytes[stat_type].increase(size);
@@ -1297,6 +1311,7 @@ class DeviceCachingAllocator {
       Block* before_free = new Block(
           block->device, block->queue, before_size, block->pool, block->ptr);
       before_free->expandable_segment = block->expandable_segment;
+      before_free->registration_counter = block->registration_counter;
       before_free->splice(block->prev, block);
       block->pool->blocks.insert(before_free);
     }
@@ -1313,6 +1328,7 @@ class DeviceCachingAllocator {
           block->pool,
           unmapped.ptr + unmapped.size);
       after_free->expandable_segment = block->expandable_segment;
+      after_free->registration_counter = block->registration_counter;
       after_free->splice(block, block->next);
       block->pool->blocks.insert(after_free);
     }
@@ -1497,6 +1513,7 @@ class DeviceCachingAllocator {
 
       block = new Block(device, queue, size, pool, block->ptr);
       block->expandable_segment = remaining->expandable_segment;
+      block->registration_counter = remaining->registration_counter;
       block->prev = remaining->prev;
       if (block->prev) {
         block->prev->next = block;
@@ -2149,6 +2166,7 @@ class DeviceCachingAllocator {
       segment_info.stream = reinterpret_cast<void*>(head_block->queue);
       segment_info.is_large = (!head_block->pool->is_small);
       segment_info.is_expandable = head_block->expandable_segment;
+      segment_info.registration_counter = head_block->registration_counter;
       segment_info.context_when_allocated =
           head_block->context_when_segment_allocated;
       MempoolId_t id = head_block->pool->owner_MempoolId();
