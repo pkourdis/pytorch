@@ -26,12 +26,13 @@ from torch.distributed.distributed_c10d import (
     WindowAccessType,
 )
 from torch.testing._internal.common_distributed import MultiProcContinuousTest
-from torch.testing._internal.common_utils import run_tests, TEST_CUDA
+from torch.testing._internal.common_utils import run_tests
 
 
 WINDOW_BACKENDS = [
     ("nccl2", "cuda"),
     ("nccl-lazy", "cuda"),
+    ("xccl2", "xpu"),
 ]
 
 
@@ -43,14 +44,17 @@ class AbstractWindowTest:
     def device(self):
         return torch.device(f"{self.device_type}:{self.rank}")
 
+    @property
+    def device_module(self):
+        return torch.get_device_module(self.device_type)
+
     @classmethod
     def backend_str(cls, device):
         return cls.backend_name
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
-        if cls.device_type.fget(cls) == "cuda":
-            torch.cuda.set_device(rank)
+        torch.get_device_module(cls.device_type.fget(cls)).set_device(rank)
         super()._init_pg(rank, world_size, rdvz_file)
 
     def _init_backend(self):
@@ -59,13 +63,13 @@ class AbstractWindowTest:
             self.skipTest(f"{self.backend_name} does not support windows")
 
     def _make_pool(self):
-        return torch.cuda.MemPool(self.backend.mem_allocator)
+        return self.device_module.MemPool(self.backend.mem_allocator)
 
     def _probe_window_support(self, pool):
         # Symmetric-window registration needs a transport that can expose
         # VMM-backed memory across ranks (NVLink intra-node or IB inter-node).
         # The probe is collective, so every rank succeeds or skips together.
-        with torch.cuda.use_mem_pool(pool):
+        with self.device_module.use_mem_pool(pool):
             probe_buf = torch.empty(1, dtype=torch.float, device=self.device)
         try:
             probe_win = dist._new_window()
@@ -80,7 +84,7 @@ class AbstractWindowTest:
         # verifies the received slice. Port of torchcomms' _window_put_test.
         pool = self._make_pool()
         self._probe_window_support(pool)
-        with torch.cuda.use_mem_pool(pool):
+        with self.device_module.use_mem_pool(pool):
             input_tensor = torch.full(
                 [count], self.rank, dtype=dtype, device=self.device
             )
@@ -110,7 +114,7 @@ class AbstractWindowTest:
                 wait_work.wait()
 
             local_tensor = win.map_remote_tensor(self.rank)
-            torch.cuda.synchronize()
+            self.device_module.synchronize()
             received = local_tensor[self.rank * count : (self.rank + 1) * count]
             expected = torch.full(
                 [count],
@@ -121,11 +125,11 @@ class AbstractWindowTest:
             self.assertEqual(received, expected, msg=f"iteration {iteration}")
             dist.barrier()
 
-        torch.cuda.synchronize()
+        self.device_module.synchronize()
         win.tensor_deregister()
         del win
         del pool
-        torch.cuda.synchronize()
+        self.device_module.synchronize()
 
     def test_put_signal_wait_sync(self):
         self._init_backend()
@@ -139,7 +143,7 @@ class AbstractWindowTest:
         self._init_backend()
         pool = self._make_pool()
         self._probe_window_support(pool)
-        with torch.cuda.use_mem_pool(pool):
+        with self.device_module.use_mem_pool(pool):
             win_buf = torch.zeros(1, device=self.device)
         win = dist._new_window(win_buf)
         next_rank = (self.rank + 1) % self.world_size
@@ -151,7 +155,7 @@ class AbstractWindowTest:
         wait_opts = WaitSignalOptions()
         wait_opts.timeout = timedelta(seconds=60)
         win.wait_signal(prev_rank, False, opts=wait_opts)
-        torch.cuda.synchronize()
+        self.device_module.synchronize()
         win.tensor_deregister()
 
     def test_signal_shared_across_windows(self):
@@ -160,7 +164,7 @@ class AbstractWindowTest:
         self._init_backend()
         pool = self._make_pool()
         self._probe_window_support(pool)
-        with torch.cuda.use_mem_pool(pool):
+        with self.device_module.use_mem_pool(pool):
             buf_a = torch.zeros(self.world_size, device=self.device)
             buf_b = torch.zeros(1, device=self.device)
         win_a = dist._new_window(buf_a)
@@ -171,7 +175,7 @@ class AbstractWindowTest:
         src.fill_(float(self.rank))
         win_a.put(src, next_rank, self.rank, False)
         win_b.wait_signal(prev_rank, False)
-        torch.cuda.synchronize()
+        self.device_module.synchronize()
         self.assertEqual(buf_a[prev_rank].item(), prev_rank)
         win_b.tensor_deregister()
         win_a.tensor_deregister()
@@ -190,22 +194,22 @@ class AbstractWindowTest:
         # after deregister_mem_pool.
         other_pool = self._make_pool()
         self.backend.register_mem_pool(other_pool)
-        with torch.cuda.use_mem_pool(other_pool):
+        with self.device_module.use_mem_pool(other_pool):
             other_buf = torch.zeros(1, device=self.device)
         other_win = dist._new_window(other_buf)
         next_rank = (self.rank + 1) % self.world_size
         prev_rank = (self.rank - 1) % self.world_size
         # Allocations of at least 10 MiB get their own segments. This one
         # exists before symm=True, so registration upgrades it.
-        with torch.cuda.use_mem_pool(pool):
+        with self.device_module.use_mem_pool(pool):
             old_seg = torch.full((3 << 20,), float(self.rank), device=self.device)
         self.backend.register_mem_pool(pool, symm=True)
         # Reuses the probe's segment.
-        with torch.cuda.use_mem_pool(pool):
+        with self.device_module.use_mem_pool(pool):
             win_buf = torch.zeros(2 * self.world_size, device=self.device)
         win = dist._new_window(win_buf)
         # A new segment, which symm=True registers as it is allocated.
-        with torch.cuda.use_mem_pool(pool):
+        with self.device_module.use_mem_pool(pool):
             new_seg = torch.full((3 << 20,), float(self.rank), device=self.device)
         opts = PutOptions()
         opts.timeout = timedelta(seconds=60)
@@ -213,7 +217,7 @@ class AbstractWindowTest:
         win.put(new_seg[:1], next_rank, self.world_size + self.rank, False)
         win.wait_signal(prev_rank, False)
         win.wait_signal(prev_rank, False)
-        torch.cuda.synchronize()
+        self.device_module.synchronize()
         self.assertEqual(win_buf[prev_rank].item(), prev_rank)
         self.assertEqual(win_buf[self.world_size + prev_rank].item(), prev_rank)
         win.tensor_deregister()
@@ -227,7 +231,7 @@ class AbstractWindowTest:
         other_win.tensor_deregister()
         self.backend.deregister_mem_pool(other_pool)
         del old_seg, new_seg, pool, other_win, other_buf, other_pool
-        torch.cuda.synchronize()
+        self.device_module.synchronize()
 
     def test_put_dtypes_and_sizes(self):
         self._init_backend()
@@ -282,7 +286,7 @@ class AbstractWindowTest:
         pool = self._make_pool()
         self._probe_window_support(pool)
         count = 1024
-        with torch.cuda.use_mem_pool(pool):
+        with self.device_module.use_mem_pool(pool):
             win_buf = torch.arange(count, dtype=torch.float, device=self.device)
         win = dist._new_window()
         win.tensor_register(win_buf)
@@ -299,7 +303,7 @@ class AbstractWindowTest:
         self._init_backend()
         pool = self._make_pool()
         self._probe_window_support(pool)
-        with torch.cuda.use_mem_pool(pool):
+        with self.device_module.use_mem_pool(pool):
             win_buf = torch.ones(16, dtype=torch.float, device=self.device)
         win = dist._new_window(win_buf)
         dist.barrier()
@@ -319,8 +323,8 @@ class AbstractWindowTest:
         with self.assertRaisesRegex(RuntimeError, "mempool|MemPool"):
             win.tensor_register(plain)
         # A private pool using the default allocator must also fail.
-        unrelated_pool = torch.cuda.MemPool()
-        with torch.cuda.use_mem_pool(unrelated_pool):
+        unrelated_pool = self.device_module.MemPool()
+        with self.device_module.use_mem_pool(unrelated_pool):
             unrelated = torch.ones(16, dtype=torch.float, device=self.device)
         with self.assertRaisesRegex(RuntimeError, "mempool|MemPool"):
             win.tensor_register(unrelated)
@@ -332,7 +336,7 @@ class AbstractWindowTest:
         # The remaining check needs a live symmetric window.
         self._probe_window_support(pool)
         # Double registration must fail.
-        with torch.cuda.use_mem_pool(pool):
+        with self.device_module.use_mem_pool(pool):
             win_buf = torch.ones(16, dtype=torch.float, device=self.device)
         win.tensor_register(win_buf)
         dist.barrier()
@@ -346,7 +350,7 @@ class AbstractWindowTest:
         self._init_backend()
         pool = self._make_pool()
         self._probe_window_support(pool)
-        with torch.cuda.use_mem_pool(pool):
+        with self.device_module.use_mem_pool(pool):
             win_buf = torch.ones(16, dtype=torch.float, device=self.device)
             src = torch.ones(16, dtype=torch.float, device=self.device)
         win = dist._new_window(win_buf)
@@ -359,7 +363,7 @@ class AbstractWindowTest:
         self._init_backend()
         pool = self._make_pool()
         self._probe_window_support(pool)
-        with torch.cuda.use_mem_pool(pool):
+        with self.device_module.use_mem_pool(pool):
             win_buf = torch.ones(16, dtype=torch.float, device=self.device)
         win = dist._new_window(win_buf)
         dst_rank = (self.rank + 1) % self.world_size
@@ -368,7 +372,7 @@ class AbstractWindowTest:
             win.put(win_buf[:1], dst_rank, -1, False)
         with self.assertRaisesRegex(RuntimeError, "exceeds|overflows"):
             win.put(win_buf[:1], dst_rank, sys.maxsize, False)
-        with torch.cuda.use_mem_pool(pool):
+        with self.device_module.use_mem_pool(pool):
             wrong_dtype = torch.ones(1, dtype=torch.int, device=self.device)
         with self.assertRaisesRegex(RuntimeError, "does not match"):
             win.put(wrong_dtype, dst_rank, 0, False)
@@ -386,7 +390,7 @@ class AbstractWindowTest:
         self._init_backend()
         pool = self._make_pool()
         self._probe_window_support(pool)
-        with torch.cuda.use_mem_pool(pool):
+        with self.device_module.use_mem_pool(pool):
             # Keep rank-dependent padding alive so the logical tensor starts at
             # a different offset in each rank's registered allocator segment.
             padding = torch.empty(1 + self.rank * 4096, device=self.device)
@@ -399,7 +403,7 @@ class AbstractWindowTest:
 
         win.put(win_buf[:1], dst_rank, dst_size - 1, False)
         win.wait_signal(src_rank, False)
-        torch.cuda.synchronize()
+        self.device_module.synchronize()
         self.assertEqual(win_buf[-1], src_rank + 10)
 
         win.tensor_deregister()
@@ -420,12 +424,11 @@ def _make_window_test_class(backend_name, device_type):
         not dist.is_backend_available(backend_name),
         f"{backend_name} backend is not available",
     )(WindowTest)
-    if device_type == "cuda":
-        cls = unittest.skipIf(
-            not TEST_CUDA or torch.cuda.device_count() < 2,
-            "window CUDA tests require at least 2 GPUs",
-        )(cls)
-    return cls
+    device_module = torch.get_device_module(device_type)
+    return unittest.skipIf(
+        not device_module.is_available() or device_module.device_count() < 2,
+        f"window {device_type} tests require at least 2 devices",
+    )(cls)
 
 
 for backend_name, device_type in WINDOW_BACKENDS:
