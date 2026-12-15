@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include <ATen/ATen.h>
+#include <ATen/xpu/MemPool.h>
 #include <ATen/xpu/XPUEvent.h>
 #include <c10/xpu/XPUStream.h>
 #include <oneapi/ccl.h>
@@ -267,6 +269,14 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   // both take memory_registration_mutex_.
   void register_address(void* addr, size_t len);
   void deregister_address(void* addr);
+
+  // MemPool registration (nccl2 registerMemPool parity). The allocator hook
+  // already registers every private-pool segment, so registerMemPool only has
+  // to cover the segments it could not reach (e.g. ones an earlier
+  // deregisterMemPool released). symm=True needs oneCCL symmetric windows,
+  // which oneCCL does not provide yet, so it is rejected.
+  void registerMemPool(at::xpu::MemPool* pool, bool symm = false);
+  void deregisterMemPool(at::xpu::MemPool* pool);
 
   // ---- accessors used by friend classes (work) ----
   XcclApi* getXcclApi() const {
@@ -566,7 +576,12 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
     size_t len{0};
   };
   std::map<void*, RegistrationHandle, std::less<>> memoryRegistrationHandles_;
+  // MemPools passed to registerMemPool; deregisterMemPool rejects others.
+  std::set<c10::MempoolId_t> registeredMemPools_;
+  // Guards memoryRegistrationHandles_ and registeredMemPools_.
   std::mutex memory_registration_mutex_;
+  // Caller must hold memory_registration_mutex_.
+  void registerAddressLocked(void* addr, size_t len);
 };
 
 } // namespace c10d::xccl2
