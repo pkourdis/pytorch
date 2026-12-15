@@ -576,11 +576,42 @@ class ProcessGroupXCCL2Test(MultiProcContinuousTest):
     def test_register_mem_pool_errors(self) -> None:
         backend = self._initialized_backend()
         pool = torch.xpu.MemPool(backend.mem_allocator)
-        with self.assertRaisesRegex(RuntimeError, "symm=True"):
-            backend.register_mem_pool(pool, symm=True)
-        # The rejected pool was never recorded.
         with self.assertRaisesRegex(RuntimeError, "not previously registered"):
             backend.deregister_mem_pool(pool)
+        backend.register_mem_pool(pool)
+        with self.assertRaisesRegex(RuntimeError, "already registered with symm=False"):
+            backend.register_mem_pool(pool, symm=True)
+        backend.deregister_mem_pool(pool)
+        with self.assertRaisesRegex(RuntimeError, "not previously registered"):
+            backend.deregister_mem_pool(pool)
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_register_mem_pool_symmetric(self) -> None:
+        # Allocations of at least 10 MiB get their own segments. Two exist
+        # before register_mem_pool(symm=True), which windows them collectively
+        # in creation order; the third is windowed as the hook sees it.
+        # Without a symmetric-capable transport, registration keeps the plain
+        # buffers and the later allocation raises instead.
+        backend = self._initialized_backend()
+        pool = torch.xpu.MemPool(backend.mem_allocator)
+        with torch.xpu.use_mem_pool(pool):
+            old = [torch.empty(3 << 20, device=self.device) for _ in range(2)]
+        backend.register_mem_pool(pool, symm=True)
+        try:
+            with torch.xpu.use_mem_pool(pool):
+                new = torch.empty(3 << 20, device=self.device)
+        except RuntimeError as e:
+            backend.deregister_mem_pool(pool)
+            self.skipTest(f"symmetric window registration unsupported: {e}")
+        for t in [*old, new]:
+            self._pool_all_reduce(t)
+        backend.deregister_mem_pool(pool)
+        # Re-registering with symm=True windows all three segments again.
+        backend.register_mem_pool(pool, symm=True)
+        self._pool_all_reduce(new)
+        backend.deregister_mem_pool(pool)
+        del old, new
 
     @requires_xccl()
     @skip_if_lt_x_gpu(2)
