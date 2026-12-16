@@ -43,9 +43,12 @@ class ProcessGroupXCCL2Test(MultiProcContinuousTest):
     def device(self) -> torch.device:
         return torch.device("xpu", self.rank)
 
-    def setUp(self) -> None:
-        super().setUp()
-        torch.xpu.set_device(self.rank)
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file) -> None:
+        # setUp runs only in the dispatcher; the workers must set the device so
+        # MemPool / use_mem_pool bind to xpu:rank rather than xpu:0.
+        torch.xpu.set_device(rank)
+        super()._init_pg(rank, world_size, rdvz_file)
 
     @requires_xccl()
     @skip_if_lt_x_gpu(2)
