@@ -167,6 +167,7 @@ class WorkXCCL : public c10d::Work {
   void recordEnd();
 
   friend class ProcessGroupXCCL;
+  friend class WindowXCCL;
   friend class WorkXCCLQueue;
 
  private:

@@ -12,6 +12,7 @@ from datetime import timedelta
 
 import torch
 import torch.distributed as dist
+import torch.distributed._symmetric_memory as symm_mem
 
 
 if not dist.is_available():
@@ -48,6 +49,12 @@ class AbstractWindowTest:
     def device_module(self):
         return torch.get_device_module(self.device_type)
 
+    @property
+    def symm_mem_backed(self):
+        # xccl2 windows live in XPU symmetric memory, which maps every peer
+        # directly (UNIFIED) and lets put read any tensor on the device.
+        return self.backend_name == "xccl2"
+
     @classmethod
     def backend_str(cls, device):
         return cls.backend_name
@@ -63,7 +70,11 @@ class AbstractWindowTest:
             self.skipTest(f"{self.backend_name} does not support windows")
 
     def _make_pool(self):
-        return self.device_module.MemPool(self.backend.mem_allocator)
+        if self.symm_mem_backed:
+            allocator = symm_mem.get_mempool_allocator(self.device)
+        else:
+            allocator = self.backend.mem_allocator
+        return self.device_module.MemPool(allocator)
 
     def _probe_window_support(self, pool):
         # Symmetric-window registration needs a transport that can expose
@@ -184,6 +195,8 @@ class AbstractWindowTest:
         # register_mem_pool(symm=True) gives the pool's existing and new
         # segments symmetric windows; deregister_mem_pool tears them down.
         self._init_backend()
+        if self.symm_mem_backed:
+            self.skipTest(f"{self.backend_name} windows do not use register_mem_pool")
         # Probe before register_mem_pool: allocating from a symm=True pool
         # raises, rather than skips, without a symmetric-memory transport.
         # The probe's segment belongs to pool, so deregister_mem_pool(pool)
@@ -308,7 +321,28 @@ class AbstractWindowTest:
         win = dist._new_window(win_buf)
         dist.barrier()
         attr = win.get_attr((self.rank + 1) % self.world_size)
-        self.assertEqual(attr.access_type, WindowAccessType.SEPARATE)
+        expected = (
+            WindowAccessType.UNIFIED
+            if self.symm_mem_backed
+            else WindowAccessType.SEPARATE
+        )
+        self.assertEqual(attr.access_type, expected)
+        win.tensor_deregister()
+
+    def test_map_remote_tensor_peer(self):
+        self._init_backend()
+        pool = self._make_pool()
+        self._probe_window_support(pool)
+        with self.device_module.use_mem_pool(pool):
+            win_buf = torch.full((16,), float(self.rank), device=self.device)
+        win = dist._new_window(win_buf)
+        peer = (self.rank + 1) % self.world_size
+        if win.get_attr(peer).access_type != WindowAccessType.UNIFIED:
+            win.tensor_deregister()
+            self.skipTest(f"{self.backend_name} does not map peer windows")
+        dist.barrier()
+        remote = win.map_remote_tensor(peer)
+        self.assertEqual(remote, torch.full_like(win_buf, float(peer)))
         win.tensor_deregister()
 
     def test_register_errors(self):
@@ -379,7 +413,7 @@ class AbstractWindowTest:
 
         # Only one rank calls put. A missing source must fail locally rather than
         # entering collective window registration and mismatching the barrier.
-        if self.rank == 0:
+        if self.rank == 0 and not self.symm_mem_backed:
             unregistered = torch.ones(1, device=self.device)
             with self.assertRaisesRegex(RuntimeError, "not in a registered"):
                 win.put(unregistered, dst_rank, 0, False)

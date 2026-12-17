@@ -44,6 +44,7 @@
 namespace c10d::xccl2 {
 
 struct CoalescedBatchResult;
+class WindowSignals;
 
 // Hint key names for XCCL backend configuration
 constexpr std::string_view kHintIsHighPriorityStream =
@@ -244,6 +245,11 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   ::c10d::ErrorType getError() override;
   std::shared_ptr<c10::Allocator> getMemAllocator() override;
 
+  // Windows are backed by XPU symmetric memory, not oneCCL; see WindowXCCL.
+  bool supportsWindow() const override;
+  c10::intrusive_ptr<::c10d::Window> new_window(
+      const std::optional<at::Tensor>& tensor = std::nullopt) override;
+
   bool supportsAbortHooks() const override {
     return true;
   }
@@ -310,6 +316,7 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   int64_t getCommPtr() const;
 
   friend class WorkXCCL;
+  friend class WindowXCCL;
 
  protected:
   const std::shared_ptr<XcclEventPool>& getEventPool() const {
@@ -599,6 +606,10 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   // Returns onecclNotImplemented when oneCCL cannot create symmetric windows
   // here. Caller must hold memory_registration_mutex_.
   onecclResult_t ensureSymmetricWindowLocked(RegistrationMap::iterator it);
+
+  // Signal slots shared by this group's windows; created by the first
+  // new_window, which is collective.
+  std::shared_ptr<WindowSignals> window_signals_;
 };
 
 } // namespace c10d::xccl2
