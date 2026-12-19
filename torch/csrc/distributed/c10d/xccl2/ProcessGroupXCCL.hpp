@@ -25,6 +25,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <ATen/ATen.h>
@@ -292,6 +293,9 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   // must call it with the same pool contents.
   void registerMemPool(at::xpu::MemPool* pool, bool symm = false);
   void deregisterMemPool(at::xpu::MemPool* pool);
+  // The oneCCL symmetric window of the registered segment containing ptr and
+  // ptr's byte offset in it, or {nullptr, 0} if the segment has no window.
+  std::pair<onecclWindow_t, size_t> lookupSegmentWindow(const void* ptr);
 
   // ---- accessors used by friend classes (work) ----
   XcclApi* getXcclApi() const {

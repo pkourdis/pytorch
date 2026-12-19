@@ -7,14 +7,46 @@
 #include <limits>
 
 #include <c10/core/DeviceGuard.h>
-#include <c10/core/StreamGuard.h>
 #include <c10/util/irange.h>
 #include <c10/util/safe_numerics.h>
 #include <torch/csrc/distributed/c10d/xccl2/ProcessGroupXCCL.hpp>
 
+// Defined in torch-xpu-ops' src/xccl/Signal.cpp, which links into the same
+// library as xccl2. Its header, Signal.hpp, pulls in SYCL kernel headers, so
+// the host prototypes are restated here; a signature change upstream fails at
+// link time.
+namespace c10d::symmetric_memory {
+void put_signal_impl_xpu(
+    uint32_t** signal_pads,
+    int dst_rank,
+    int channel,
+    int rank,
+    int world_size,
+    size_t timeout_ms,
+    c10::xpu::XPUStream& stream);
+void wait_signal_impl_xpu(
+    uint32_t** signal_pads,
+    int src_rank,
+    int channel,
+    int rank,
+    int world_size,
+    size_t timeout_ms,
+    c10::xpu::XPUStream& stream);
+} // namespace c10d::symmetric_memory
+
 namespace c10d::xccl2 {
 
 namespace symm_mem = ::c10d::symmetric_memory;
+
+namespace {
+constexpr const char* kAllocationError =
+    "WindowXCCL: the tensor must be allocated from a MemPool with oneCCL "
+    "symmetric windows, i.e. torch.xpu.MemPool(backend.mem_allocator) "
+    "registered with backend.register_mem_pool(pool, symm=True) (Arc GPUs "
+    "only), or from the symmetric-memory MemPool, "
+    "torch.xpu.MemPool(torch.distributed._symmetric_memory."
+    "get_mempool_allocator(device))";
+} // namespace
 
 WindowSignals::WindowSignals(ProcessGroupXCCL& pg) {
   const auto& group_name = pg.getGroupUid();
@@ -22,7 +54,10 @@ WindowSignals::WindowSignals(ProcessGroupXCCL& pg) {
       {1}, {1}, at::kByte, pg.getDevice(), group_name, std::nullopt);
   handle_ = symm_mem::rendezvous(buf_, group_name);
   TORCH_CHECK(handle_, "WindowXCCL: rendezvous of the signal buffer failed");
-  const auto world_size = static_cast<size_t>(pg.getSize());
+  pads_dev_ = reinterpret_cast<uint32_t**>(handle_->get_signal_pad_ptrs_dev());
+  rank_ = handle_->get_rank();
+  world_size_ = handle_->get_world_size();
+  const auto world_size = static_cast<size_t>(world_size_);
   num_channels_ =
       symm_mem::get_signal_pad_size() / sizeof(uint32_t) / world_size;
   TORCH_CHECK(
@@ -36,17 +71,25 @@ WindowSignals::WindowSignals(ProcessGroupXCCL& pg) {
   received_.assign(world_size, 0);
 }
 
-void WindowSignals::signal(int peer, size_t timeout_ms) {
+void WindowSignals::signal(
+    int peer,
+    size_t timeout_ms,
+    c10::xpu::XPUStream stream) {
   std::lock_guard<std::mutex> lock(mutex_);
-  handle_->put_signal(
-      peer, static_cast<int>(sent_[peer] % num_channels_), timeout_ms);
+  const auto channel = static_cast<int>(sent_[peer] % num_channels_);
+  symm_mem::put_signal_impl_xpu(
+      pads_dev_, peer, channel, rank_, world_size_, timeout_ms, stream);
   ++sent_[peer];
 }
 
-void WindowSignals::wait(int peer, size_t timeout_ms) {
+void WindowSignals::wait(
+    int peer,
+    size_t timeout_ms,
+    c10::xpu::XPUStream stream) {
   std::lock_guard<std::mutex> lock(mutex_);
-  handle_->wait_signal(
-      peer, static_cast<int>(received_[peer] % num_channels_), timeout_ms);
+  const auto channel = static_cast<int>(received_[peer] % num_channels_);
+  symm_mem::wait_signal_impl_xpu(
+      pads_dev_, peer, channel, rank_, world_size_, timeout_ms, stream);
   ++received_[peer];
 }
 
@@ -57,7 +100,7 @@ WindowXCCL::WindowXCCL(
   TORCH_CHECK(pg_ && signals_, "WindowXCCL: null ProcessGroupXCCL");
 }
 
-void WindowXCCL::exchangePeerMetadata(
+std::vector<size_t> WindowXCCL::exchangePeerMetadata(
     size_t local_offset,
     size_t local_size,
     at::ScalarType local_dtype) {
@@ -101,32 +144,34 @@ void WindowXCCL::exchangePeerMetadata(
     peer_sizes.push_back(static_cast<size_t>(peer_metadata[1]));
     peer_dtypes.push_back(static_cast<at::ScalarType>(peer_metadata[2]));
   }
-  peer_win_offsets_ = std::move(peer_offsets);
   peer_win_sizes_ = std::move(peer_sizes);
   peer_dtypes_ = std::move(peer_dtypes);
+  return peer_offsets;
 }
 
 void WindowXCCL::tensor_register(const at::Tensor& tensor, bool owning) {
   TORCH_CHECK(tensor.defined(), "WindowXCCL: a valid tensor is required");
   checkDeviceAndThrow(tensor);
-  TORCH_CHECK(handle_ == nullptr, "WindowXCCL: double registration");
+  TORCH_CHECK(!registered_, "WindowXCCL: double registration");
   TORCH_CHECK(tensor.is_contiguous(), "WindowXCCL: contiguous tensor required");
-  // Rank-local, so a bad tensor fails before the collective rendezvous.
-  TORCH_CHECK(
-      symm_mem::is_symm_mem_tensor(tensor),
-      "WindowXCCL: the tensor must be allocated from the symmetric-memory "
-      "MemPool, e.g. torch.xpu.MemPool("
-      "torch.distributed._symmetric_memory.get_mempool_allocator(device))");
+  auto* data = static_cast<char*>(tensor.data_ptr());
+  // Both lookups are rank-local, so a bad tensor fails before any collective.
+  auto [win, offset] = pg_->lookupSegmentWindow(data);
+  const bool symm = win == nullptr && symm_mem::is_symm_mem_tensor(tensor);
+  TORCH_CHECK(win != nullptr || symm, kAllocationError);
   c10::DeviceGuard device_guard(pg_->getDevice());
 
-  // Collective. Every rank's buffer pointer is the base of its block, which
-  // all ranks must have allocated with the same size.
-  auto handle = symm_mem::rendezvous(tensor, pg_->getGroupUid());
-  TORCH_CHECK(handle, "WindowXCCL: symmetric-memory rendezvous failed");
-  const auto* base = static_cast<const char*>(
-      handle->get_buffer_ptrs().at(handle->get_rank()));
-  const auto offset = static_cast<size_t>(
-      static_cast<const char*>(tensor.const_data_ptr()) - base);
+  c10::intrusive_ptr<symm_mem::SymmetricMemory> symm_handle;
+  std::vector<void*> block_ptrs;
+  if (symm) {
+    // Collective. Every rank's buffer pointer is the base of its block, which
+    // all ranks must have allocated with the same size.
+    symm_handle = symm_mem::rendezvous(tensor, pg_->getGroupUid());
+    TORCH_CHECK(symm_handle, "WindowXCCL: symmetric-memory rendezvous failed");
+    block_ptrs = symm_handle->get_buffer_ptrs();
+    offset = static_cast<size_t>(
+        data - static_cast<char*>(block_ptrs.at(symm_handle->get_rank())));
+  }
   size_t win_size = 0;
   TORCH_CHECK(
       !c10::mul_overflows(
@@ -134,20 +179,47 @@ void WindowXCCL::tensor_register(const at::Tensor& tensor, bool owning) {
           tensor.element_size(),
           &win_size),
       "WindowXCCL: tensor size overflows size_t");
-  exchangePeerMetadata(offset, win_size, tensor.scalar_type());
-  handle_ = std::move(handle);
+  const auto peer_offsets =
+      exchangePeerMetadata(offset, win_size, tensor.scalar_type());
+
+  const auto rank = pg_->getRank();
+  std::vector<char*> peer_ptrs(pg_->getSize(), nullptr);
+  for (const auto r : c10::irange(pg_->getSize())) {
+    if (r == rank) {
+      peer_ptrs[r] = data;
+    } else if (symm) {
+      peer_ptrs[r] = static_cast<char*>(block_ptrs[r]) + peer_offsets[r];
+    } else {
+      void* ptr = nullptr;
+      const auto rc = pg_->getXcclApi()->getPeerDevicePointer(
+          win, peer_offsets[r], static_cast<int>(r), &ptr);
+      TORCH_CHECK(
+          rc == onecclSuccess && ptr != nullptr,
+          "WindowXCCL: oneCCL has no device mapping of rank ",
+          r,
+          "'s window (",
+          pg_->getXcclApi()->getErrorString(rc),
+          "); every rank must be on this node");
+      peer_ptrs[r] = static_cast<char*>(ptr);
+    }
+  }
+  peer_ptrs_ = std::move(peer_ptrs);
+  symm_handle_ = std::move(symm_handle);
+  registered_ = true;
   if (owning) {
     buf_tensor_ = tensor;
   }
 }
 
 void WindowXCCL::tensor_deregister() {
-  // The symmetric block's peer mappings live until the block is freed; the
-  // barriers only keep ranks aligned so no peer still puts into this tensor.
+  // Peer mappings live until the symmetric block is freed or the oneCCL
+  // window is deregistered; the barriers only keep ranks aligned so no peer
+  // still puts into this tensor.
   pg_->barrier()->wait();
-  TORCH_CHECK(handle_ != nullptr, "WindowXCCL: double deregistration");
-  handle_.reset();
-  peer_win_offsets_.clear();
+  TORCH_CHECK(registered_, "WindowXCCL: double deregistration");
+  registered_ = false;
+  symm_handle_.reset();
+  peer_ptrs_.clear();
   peer_win_sizes_.clear();
   peer_dtypes_.clear();
   buf_tensor_.reset();
@@ -201,24 +273,19 @@ c10::intrusive_ptr<::c10d::Work> WindowXCCL::put(
       " bytes) exceeds the window size (",
       peer_win_sizes_[peer],
       " bytes)");
-  size_t peer_offset = 0;
-  TORCH_CHECK(
-      !c10::add_overflows(
-          peer_win_offsets_[peer], target_offset_bytes, &peer_offset),
-      "WindowXCCL: target byte offset overflows size_t");
 
   c10::DeviceGuard device_guard(pg_->getDevice());
   auto stream = pg_->getOperationStream(asyncOp);
-  c10::StreamGuard stream_guard(stream);
   auto timeout = pg_->operationTimeout(opts.timeout);
   auto work = pg_->createWork(stream, timeout, tensor);
   work->recordStart("put", tensor);
-  auto* dst =
-      static_cast<char*>(handle_->get_buffer_ptrs()[peer]) + peer_offset;
   // The queue is in order, so the copy lands before the signal is raised.
-  stream.queue().memcpy(dst, tensor.const_data_ptr(), put_bytes);
+  stream.queue().memcpy(
+      peer_ptrs_[peer] + target_offset_bytes,
+      tensor.const_data_ptr(),
+      put_bytes);
   signals_->signal(
-      static_cast<int>(dstRank), static_cast<size_t>(timeout.count()));
+      static_cast<int>(dstRank), static_cast<size_t>(timeout.count()), stream);
   work->recordEnd();
   pg_->enqueueWork(work, stream);
   return work;
@@ -229,17 +296,16 @@ c10::intrusive_ptr<::c10d::Work> WindowXCCL::signalOp(
     int64_t peerRank,
     bool asyncOp,
     std::chrono::milliseconds opt_timeout,
-    void (WindowSignals::*op)(int, size_t)) {
+    void (WindowSignals::*op)(int, size_t, c10::xpu::XPUStream)) {
   checkWindowAndThrow();
   checkPeerRankAndThrow(peerRank);
   c10::DeviceGuard device_guard(pg_->getDevice());
   auto stream = pg_->getOperationStream(asyncOp);
-  c10::StreamGuard stream_guard(stream);
   auto timeout = pg_->operationTimeout(opt_timeout);
   auto work = pg_->createWork(stream, timeout);
   work->recordStart(name);
   ((*signals_).*op)(
-      static_cast<int>(peerRank), static_cast<size_t>(timeout.count()));
+      static_cast<int>(peerRank), static_cast<size_t>(timeout.count()), stream);
   work->recordEnd();
   pg_->enqueueWork(work, stream);
   return work;
@@ -269,16 +335,14 @@ at::Tensor WindowXCCL::map_remote_tensor(int64_t rank) {
   }
   // Peers only exchange byte size and dtype, so the mapping is 1-D.
   const auto peer = static_cast<size_t>(rank);
-  auto* ptr = static_cast<char*>(handle_->get_buffer_ptrs()[peer]) +
-      peer_win_offsets_[peer];
   const auto numel = static_cast<int64_t>(
       peer_win_sizes_[peer] / c10::elementSize(peer_dtypes_[peer]));
   const auto& device = pg_->getDevice();
-  return at::for_blob(ptr, {numel})
+  return at::for_blob(peer_ptrs_[peer], {numel})
       .options(at::TensorOptions().dtype(peer_dtypes_[peer]).device(device))
       .target_device(device)
-      // Keeps the peer mappings alive with the tensor.
-      .deleter([handle = handle_](void* /*unused*/) {})
+      // Keeps symmetric-memory peer mappings alive with the tensor.
+      .deleter([handle = symm_handle_](void* /*unused*/) {})
       .make_tensor();
 }
 
@@ -290,7 +354,7 @@ at::Tensor WindowXCCL::map_remote_tensor(int64_t rank) {
 
 void WindowXCCL::checkWindowAndThrow() const {
   TORCH_CHECK(
-      handle_ != nullptr,
+      registered_,
       "WindowXCCL: window not registered (call tensor_register first)");
 }
 
