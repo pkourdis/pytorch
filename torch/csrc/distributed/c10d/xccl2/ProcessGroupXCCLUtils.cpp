@@ -385,6 +385,10 @@ void ProcessGroupXCCL::register_address(void* addr, size_t len) {
   TORCH_CHECK(
       !memoryRegistrationHandles_.count(addr),
       "Memory already registered with XCCL");
+  registerAddressLocked(addr, len);
+}
+
+void ProcessGroupXCCL::registerAddressLocked(void* addr, size_t len) {
   void* handle = nullptr;
   XCCL_CHECK(
       xccl_api_,
@@ -409,6 +413,63 @@ void ProcessGroupXCCL::deregister_address(void* addr) {
       xccl_api_->commDeregister(xccl_comm_, it->second.handle),
       "Failed to deregister memory with XCCL");
   memoryRegistrationHandles_.erase(it);
+}
+
+namespace {
+
+constexpr const char* kUninitializedCommError =
+    "XCCL communicator has not been initialized before mem pool registration. "
+    "Pass `device_id` to init_process_group, or run a collective first, to "
+    "initialize it eagerly";
+
+} // namespace
+
+void ProcessGroupXCCL::registerMemPool(at::xpu::MemPool* pool, bool symm) {
+  TORCH_CHECK(
+      !symm,
+      "register_mem_pool(symm=True) is not supported by ProcessGroupXCCL: "
+      "oneCCL does not provide symmetric window registration yet");
+  if (xccl_comm_ == nullptr) {
+    C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
+  }
+  TORCH_CHECK(
+      pool->device() == device_.index(),
+      "MemPool is on device ",
+      static_cast<int>(pool->device()),
+      " but this process group is bound to ",
+      device_);
+  TC_LOG(INFO, this) << "Registering MemPool " << pool->id().first << ":"
+                     << pool->id().second << " on " << device_;
+  const auto segments =
+      c10::xpu::XPUCachingAllocator::snapshot(pool->id()).segments;
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+  registeredMemPools_.insert(pool->id());
+  for (const auto& segment : segments) {
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    void* addr = reinterpret_cast<void*>(segment.address);
+    if (!memoryRegistrationHandles_.count(addr)) {
+      registerAddressLocked(addr, segment.total_size);
+    }
+  }
+}
+
+void ProcessGroupXCCL::deregisterMemPool(at::xpu::MemPool* pool) {
+  if (xccl_comm_ == nullptr) {
+    C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
+  }
+  {
+    std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+    TORCH_CHECK(
+        registeredMemPools_.erase(pool->id()) == 1,
+        "Trying to unregister not previously registered pool");
+  }
+  TC_LOG(INFO, this) << "Deregistering MemPool " << pool->id().first << ":"
+                     << pool->id().second << " on " << device_;
+  for (const auto& segment :
+       c10::xpu::XPUCachingAllocator::snapshot(pool->id()).segments) {
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    deregister_address(reinterpret_cast<void*>(segment.address));
+  }
 }
 
 void ProcessGroupXCCL::enableCollectivesTiming() {
