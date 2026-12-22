@@ -575,6 +575,11 @@ void ProcessGroupXCCL::finalize() {
   // to terminate the process.
   stopWatchdog();
 
+  {
+    std::lock_guard<std::mutex> lock(graph_capture_work_mutex_);
+    graph_capture_work_refs_.clear();
+  }
+
   // Wait for all pending work objects to complete and get final status
   auto work_status = workq_.finalize();
 
