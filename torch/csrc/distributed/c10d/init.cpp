@@ -4793,12 +4793,12 @@ Returns:
               &::c10d::xccl2::ProcessGroupXCCL::registerMemPool,
               py::arg("pool"),
               py::arg("symm") = false,
-              R"(Register ``pool``'s segments with this communicator. ``symm=True`` is not supported yet.)")
+              R"(Register ``pool``'s segments with this communicator. With ``symm=True``, its segments also get symmetric windows; this is collective, as are later allocations from the pool. Call :meth:`deregister_mem_pool` before re-registering with a different ``symm``.)")
           .def(
               "deregister_mem_pool",
               &::c10d::xccl2::ProcessGroupXCCL::deregisterMemPool,
               py::arg("pool"),
-              R"(Deregister ``pool``'s segments from this communicator.)")
+              R"(Deregister ``pool`` from this communicator and tear down its segment windows.)")
           .def(
               "perform_nocolor_split",
               &::c10d::xccl2::ProcessGroupXCCL::performNocolorSplit,

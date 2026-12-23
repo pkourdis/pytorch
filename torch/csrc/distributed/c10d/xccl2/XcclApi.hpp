@@ -10,7 +10,20 @@
 
 #include <c10/xpu/XPUStream.h>
 
+// oneCCL 2022.2 provides window registration; older headers may not declare it.
+#if defined(ONECCL_VERSION_CODE) && \
+    ONECCL_VERSION_CODE >= ONECCL_VERSION(2022, 2, 0)
+#define XCCL_HAS_COMM_WINDOW_REGISTER
+#endif
+
 namespace c10d::xccl2 {
+
+// winFlags for XcclApi::commWindowRegister.
+#ifdef XCCL_HAS_COMM_WINDOW_REGISTER
+constexpr int kXcclWinCollSymmetric = ONECCL_WINDOW_COLL_SYMMETRIC;
+#else
+constexpr int kXcclWinCollSymmetric = 1;
+#endif
 
 /**
  * Abstract interface for oneCCL API operations.
@@ -229,8 +242,8 @@ class XcclApi {
       int stat,
       uint64_t* value) = 0;
 
-  // Window / one-sided RMA operations.
-  // Not supported by oneCCL yet.
+  // Window / one-sided RMA operations. oneCCL 2022.2 provides window
+  // registration only; winGetUserPtr and the put/signal ops are stubs.
   [[nodiscard]] virtual onecclResult_t commWindowRegister(
       onecclComm_t comm,
       void* buffer,

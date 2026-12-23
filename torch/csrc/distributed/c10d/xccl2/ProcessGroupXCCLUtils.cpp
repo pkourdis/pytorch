@@ -5,6 +5,7 @@
 #include <oneapi/ccl.h>
 #include <torch/csrc/distributed/c10d/xccl2/Logging.hpp>
 #include <torch/csrc/distributed/c10d/xccl2/XCCLCachingAllocatorHook.hpp>
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -377,7 +378,10 @@ void ProcessGroupXCCL::ensureTensorContiguous(const at::Tensor& tensor) {
   }
 }
 
-void ProcessGroupXCCL::register_address(void* addr, size_t len) {
+void ProcessGroupXCCL::register_address(
+    void* addr,
+    size_t len,
+    const std::optional<c10::MempoolId_t>& pool) {
   if (xccl_comm_ == nullptr) {
     return;
   }
@@ -386,6 +390,28 @@ void ProcessGroupXCCL::register_address(void* addr, size_t len) {
       !memoryRegistrationHandles_.count(addr),
       "Memory already registered with XCCL");
   registerAddressLocked(addr, len);
+  if (!pool) {
+    return;
+  }
+  // The hook passes every segment's owning pool; only pools registered here
+  // with symm=True get windows.
+  auto pool_it = registeredMemPools_.find(*pool);
+  if (pool_it == registeredMemPools_.end() || !pool_it->second) {
+    return;
+  }
+  auto rc = ensureSymmetricWindowLocked(memoryRegistrationHandles_.find(addr));
+  TORCH_CHECK(
+      rc != onecclNotImplemented,
+      "Cannot give segment ",
+      addr,
+      " of a symm=True MemPool a oneCCL symmetric window: oneCCL cannot "
+      "create symmetric windows on this system");
+  TORCH_CHECK(
+      rc == onecclSuccess,
+      "Failed to register segment ",
+      addr,
+      " as a oneCCL symmetric window: ",
+      xccl_api_->getErrorString(rc));
 }
 
 void ProcessGroupXCCL::registerAddressLocked(void* addr, size_t len) {
@@ -395,10 +421,31 @@ void ProcessGroupXCCL::registerAddressLocked(void* addr, size_t len) {
       xccl_comm_,
       xccl_api_->commRegister(xccl_comm_, addr, len, &handle),
       "Failed to register memory with XCCL");
-  memoryRegistrationHandles_.emplace(addr, RegistrationHandle{handle, len});
+  memoryRegistrationHandles_.emplace(
+      addr, RegistrationHandle{handle, nullptr, len});
 }
 
-void ProcessGroupXCCL::deregister_address(void* addr) {
+onecclResult_t ProcessGroupXCCL::ensureSymmetricWindowLocked(
+    RegistrationMap::iterator it) {
+  if (it->second.winHandle != nullptr) {
+    return onecclSuccess;
+  }
+  onecclWindow_t win = nullptr;
+  auto rc = xccl_api_->commWindowRegister(
+      xccl_comm_, it->first, it->second.len, &win, kXcclWinCollSymmetric);
+  if (rc != onecclSuccess) {
+    return rc;
+  }
+  if (win == nullptr) {
+    return onecclNotImplemented;
+  }
+  it->second.winHandle = win;
+  return onecclSuccess;
+}
+
+void ProcessGroupXCCL::deregister_address(
+    void* addr,
+    bool from_allocator_hook) {
   if (xccl_comm_ == nullptr) {
     return;
   }
@@ -406,6 +453,22 @@ void ProcessGroupXCCL::deregister_address(void* addr) {
   auto it = memoryRegistrationHandles_.find(addr);
   if (it == memoryRegistrationHandles_.end()) {
     return;
+  }
+  if (it->second.winHandle != nullptr) {
+    // The allocator is about to hand this range back, and a later allocation
+    // reusing it would resolve to a stale window, so tear the window down
+    // even when the hook is the one asking.
+    if (from_allocator_hook) {
+      TORCH_WARN_ONCE(
+          "A symmetric-window segment was freed without deregister_mem_pool() "
+          "being called first, so its oneCCL window is being torn down from "
+          "the XPU allocator hook. Call deregister_mem_pool() on every rank "
+          "before freeing the pool's memory.");
+    }
+    XCCL_CHECK_IGNORE(
+        xccl_api_,
+        xccl_api_->commWindowDeregister(xccl_comm_, it->second.winHandle),
+        "onecclCommWindowDeregister failed for segment");
   }
   XCCL_CHECK(
       xccl_api_,
@@ -425,10 +488,6 @@ constexpr const char* kUninitializedCommError =
 } // namespace
 
 void ProcessGroupXCCL::registerMemPool(at::xpu::MemPool* pool, bool symm) {
-  TORCH_CHECK(
-      !symm,
-      "register_mem_pool(symm=True) is not supported by ProcessGroupXCCL: "
-      "oneCCL does not provide symmetric window registration yet");
   if (xccl_comm_ == nullptr) {
     C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
   }
@@ -439,17 +498,54 @@ void ProcessGroupXCCL::registerMemPool(at::xpu::MemPool* pool, bool symm) {
       " but this process group is bound to ",
       device_);
   TC_LOG(INFO, this) << "Registering MemPool " << pool->id().first << ":"
-                     << pool->id().second << " on " << device_;
-  const auto segments =
-      c10::xpu::XPUCachingAllocator::snapshot(pool->id()).segments;
+                     << pool->id().second << " (symm=" << symm << ") on "
+                     << device_;
+  // Taken before memory_registration_mutex_, which the allocator hook acquires
+  // while holding the allocator's own mutex.
+  auto segments = c10::xpu::XPUCachingAllocator::snapshot(pool->id()).segments;
+  // Symmetric window registration is collective, so every rank has to walk
+  // the segments in the same order: their creation order.
+  std::sort(segments.begin(), segments.end(), [](const auto& a, const auto& b) {
+    return a.registration_counter < b.registration_counter;
+  });
   std::lock_guard<std::mutex> lock(memory_registration_mutex_);
-  registeredMemPools_.insert(pool->id());
+  auto [pool_it, inserted] = registeredMemPools_.try_emplace(pool->id(), symm);
+  TORCH_CHECK(
+      inserted || pool_it->second == symm,
+      "MemPool is already registered with symm=",
+      pool_it->second ? "True" : "False",
+      "; call deregister_mem_pool before registering it with symm=",
+      symm ? "True" : "False");
+  bool symmUnsupported = false;
   for (const auto& segment : segments) {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     void* addr = reinterpret_cast<void*>(segment.address);
     if (!memoryRegistrationHandles_.count(addr)) {
       registerAddressLocked(addr, segment.total_size);
     }
+    if (!symm) {
+      continue;
+    }
+    auto rc =
+        ensureSymmetricWindowLocked(memoryRegistrationHandles_.find(addr));
+    if (rc == onecclNotImplemented) {
+      // As in nccl2: keep the plain registration and say so. Segments the pool
+      // allocates later still require a window and fail in register_address.
+      symmUnsupported = true;
+      continue;
+    }
+    TORCH_CHECK(
+        rc == onecclSuccess,
+        "Failed to register segment ",
+        addr,
+        " as a oneCCL symmetric window: ",
+        xccl_api_->getErrorString(rc));
+  }
+  if (symmUnsupported) {
+    TC_LOG(WARNING, this) << "Symmetric window registration unavailable for "
+                          << "MemPool " << pool->id().first << ":"
+                          << pool->id().second
+                          << "; its buffers stay registered as plain buffers.";
   }
 }
 
@@ -467,6 +563,8 @@ void ProcessGroupXCCL::deregisterMemPool(at::xpu::MemPool* pool) {
                      << pool->id().second << " on " << device_;
   for (const auto& segment :
        c10::xpu::XPUCachingAllocator::snapshot(pool->id()).segments) {
+    // deregister_address tears a symmetric window down before the plain
+    // registration and tolerates a segment that is not registered.
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     deregister_address(reinterpret_cast<void*>(segment.address));
   }

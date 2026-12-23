@@ -16,8 +16,10 @@ class ProcessGroupXCCL;
 // Process-wide singleton that mirrors XPU caching-allocator segments into
 // every live ProcessGroupXCCL via onecclCommRegister. Registering a segment
 // once lets oneCCL skip the per-operation buffer setup, so this is purely a
-// performance optimization -- collectives are correct without it.
-// Segments of private MemPools are always registered; default-pool segments
+// performance optimization -- collectives are correct without it. For pools
+// registered with register_mem_pool(symm=True), it also gives new segments
+// their symmetric windows. Segments of private MemPools are always
+// registered; default-pool segments
 // only with TORCH_XCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK=1, as in nccl2.
 class XCCLCachingAllocatorHook {
  public:

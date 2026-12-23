@@ -308,27 +308,35 @@ onecclResult_t DefaultXcclApi::commMemStats(
   return onecclNotImplemented;
 }
 
-// oneCCL does not have the implementation for the Window
-// and related APIs yet, so leaving the APIs as placeholders.
-// Uncomment the calls (and drop the [[maybe_unused]])
-// once it does.
+// oneCCL itself returns onecclNotImplemented when the device API is
+// unavailable on this system.
 onecclResult_t DefaultXcclApi::commWindowRegister(
     [[maybe_unused]] onecclComm_t comm,
     [[maybe_unused]] void* buffer,
     [[maybe_unused]] size_t size,
     [[maybe_unused]] onecclWindow_t* win,
     [[maybe_unused]] int winFlags) {
-  // return onecclCommWindowRegister(comm, buffer, size, win, winFlags);
+#ifdef XCCL_HAS_COMM_WINDOW_REGISTER
+  std::lock_guard<std::mutex> lock(api_mutex_);
+  return onecclCommWindowRegister(
+      comm, buffer, size, win, static_cast<onecclWindowFlags_t>(winFlags));
+#else
   return onecclNotImplemented;
+#endif
 }
 
 onecclResult_t DefaultXcclApi::commWindowDeregister(
     [[maybe_unused]] onecclComm_t comm,
     [[maybe_unused]] onecclWindow_t win) {
-  // return onecclCommWindowDeregister(comm, win);
+#ifdef XCCL_HAS_COMM_WINDOW_REGISTER
+  std::lock_guard<std::mutex> lock(api_mutex_);
+  return onecclCommWindowDeregister(comm, win);
+#else
   return onecclNotImplemented;
+#endif
 }
 
+// The put/signal RMA operations below have no oneCCL equivalent yet.
 onecclResult_t DefaultXcclApi::winGetUserPtr(
     [[maybe_unused]] onecclComm_t comm,
     [[maybe_unused]] onecclWindow_t win,

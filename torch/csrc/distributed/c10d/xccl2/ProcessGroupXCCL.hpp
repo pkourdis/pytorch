@@ -21,7 +21,6 @@
 #include <mutex>
 #include <optional>
 #include <queue>
-#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -266,15 +265,25 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
 
   // ---- caching-allocator segment registration ----
   // Called by XCCLCachingAllocatorHook, possibly from an allocator thread, so
-  // both take memory_registration_mutex_.
-  void register_address(void* addr, size_t len);
-  void deregister_address(void* addr);
+  // both take memory_registration_mutex_. `pool` is the segment's owning pool,
+  // passed only for a fresh SEGMENT_ALLOC: if it was registered with
+  // symm=True the segment also gets a symmetric window, which is collective,
+  // so every rank must allocate the pool's segments in the same order.
+  void register_address(
+      void* addr,
+      size_t len,
+      const std::optional<c10::MempoolId_t>& pool = std::nullopt);
+  // from_allocator_hook only controls diagnostics: a symmetric window torn
+  // down from the hook means the segment was freed without deregisterMemPool.
+  void deregister_address(void* addr, bool from_allocator_hook = false);
 
   // MemPool registration (nccl2 registerMemPool parity). The allocator hook
   // already registers every private-pool segment, so registerMemPool only has
   // to cover the segments it could not reach (e.g. ones an earlier
-  // deregisterMemPool released). symm=True needs oneCCL symmetric windows,
-  // which oneCCL does not provide yet, so it is rejected.
+  // deregisterMemPool released) and, for symm, give the pool's segments
+  // ONECCL_WINDOW_COLL_SYMMETRIC windows. Segments the pool allocates later
+  // get theirs from register_address. Collective when symm is set: every rank
+  // must call it with the same pool contents.
   void registerMemPool(at::xpu::MemPool* pool, bool symm = false);
   void deregisterMemPool(at::xpu::MemPool* pool);
 
@@ -571,15 +580,23 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   // segment base address. Touched from allocator threads, hence the mutex.
   struct RegistrationHandle {
     void* handle{nullptr};
+    onecclWindow_t winHandle{nullptr};
     size_t len{0};
   };
-  std::map<void*, RegistrationHandle, std::less<>> memoryRegistrationHandles_;
-  // MemPools passed to registerMemPool; deregisterMemPool rejects others.
-  std::set<c10::MempoolId_t> registeredMemPools_;
+  using RegistrationMap = std::map<void*, RegistrationHandle, std::less<>>;
+  RegistrationMap memoryRegistrationHandles_;
+  // MemPools passed to registerMemPool -> whether they were registered with
+  // symm. deregisterMemPool rejects others; register_address uses the flag to
+  // window-register segments the pool allocates later.
+  std::map<c10::MempoolId_t, bool> registeredMemPools_;
   // Guards memoryRegistrationHandles_ and registeredMemPools_.
   std::mutex memory_registration_mutex_;
   // Caller must hold memory_registration_mutex_.
   void registerAddressLocked(void* addr, size_t len);
+  // Gives a registered segment a symmetric window if it has none. Collective.
+  // Returns onecclNotImplemented when oneCCL cannot create symmetric windows
+  // here. Caller must hold memory_registration_mutex_.
+  onecclResult_t ensureSymmetricWindowLocked(RegistrationMap::iterator it);
 };
 
 } // namespace c10d::xccl2

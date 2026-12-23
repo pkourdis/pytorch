@@ -112,7 +112,7 @@ void XCCLCachingAllocatorHook::regDeregMem(
         !registeredMemMap_.count(addr), "Memory already registered with XCCL");
     registeredMemMap_.emplace(addr, MemInfo{len, te.device_});
     for (auto* comm : commsForDevice(registeredComms_, te.device_)) {
-      comm->register_address(addr, len);
+      comm->register_address(addr, len, te.mempool_);
     }
   } else {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -121,7 +121,7 @@ void XCCLCachingAllocatorHook::regDeregMem(
         registeredMemMap_.count(addr), "Memory not registered with XCCL");
     registeredMemMap_.erase(addr);
     for (auto* comm : commsForDevice(registeredComms_, te.device_)) {
-      comm->deregister_address(addr);
+      comm->deregister_address(addr, /*from_allocator_hook=*/true);
     }
   }
 }
