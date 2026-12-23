@@ -38,13 +38,6 @@ namespace c10d::xccl2 {
 
 namespace symm_mem = ::c10d::symmetric_memory;
 
-namespace {
-constexpr const char* kAllocationError =
-    "WindowXCCL: the tensor must be allocated from a MemPool with oneCCL "
-    "symmetric windows, i.e. torch.xpu.MemPool(backend.mem_allocator) "
-    "registered with backend.register_mem_pool(pool, symm=True)";
-} // namespace
-
 WindowSignals::WindowSignals(ProcessGroupXCCL& pg)
     : rank_(pg.getRank()), world_size_(pg.getSize()) {
   const auto world_size = static_cast<size_t>(world_size_);
@@ -220,10 +213,16 @@ void WindowXCCL::tensor_register(const at::Tensor& tensor, bool owning) {
   TORCH_CHECK(!registered_, "WindowXCCL: double registration");
   TORCH_CHECK(tensor.is_contiguous(), "WindowXCCL: contiguous tensor required");
   auto* data = static_cast<char*>(tensor.data_ptr());
-  // Rank-local, so a bad tensor fails before any collective.
-  const auto [win, offset] = pg_->lookupSegmentWindow(data);
-  TORCH_CHECK(win != nullptr, kAllocationError);
   c10::DeviceGuard device_guard(pg_->getDevice());
+  // As in nccl2, gives the tensor's segment a oneCCL symmetric window if it
+  // has none (collective); a tensor outside a oneCCL MemPool segment fails
+  // first, rank-locally.
+  pg_->ensureSegmentWindow(data);
+  const auto [win, offset] = pg_->lookupSegmentWindow(data);
+  TORCH_CHECK(
+      win != nullptr,
+      "WindowXCCL: window registration succeeded but segment lookup returned "
+      "null (internal error)");
 
   size_t win_size = 0;
   TORCH_CHECK(

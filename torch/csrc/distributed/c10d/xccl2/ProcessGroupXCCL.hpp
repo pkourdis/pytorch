@@ -296,6 +296,11 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   // The oneCCL symmetric window of the registered segment containing ptr and
   // ptr's byte offset in it, or {nullptr, 0} if the segment has no window.
   std::pair<onecclWindow_t, size_t> lookupSegmentWindow(const void* ptr);
+  // Gives the registered segment containing ptr a oneCCL symmetric window if
+  // it has none, as nccl2's ensureSegmentWindow. Collective: every rank must
+  // call it with matching segments. Throws, before any collective, if ptr is
+  // not in a getMemAllocator segment.
+  void ensureSegmentWindow(const void* ptr);
 
   // ---- accessors used by friend classes (work) ----
   XcclApi* getXcclApi() const {
@@ -605,6 +610,12 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   std::mutex memory_registration_mutex_;
   // Caller must hold memory_registration_mutex_.
   void registerAddressLocked(void* addr, size_t len);
+  // Caller must hold memory_registration_mutex_. Returns end() when ptr is not
+  // inside a registered segment.
+  RegistrationMap::iterator findContainingRegistrationLocked(const void* ptr);
+  // Whether [ptr, ptr + len) lies in a live getMemAllocator (onecclMemAlloc)
+  // allocation on this group's device.
+  bool isXcclAllocatorSegment(const void* ptr, size_t len) const;
   // Gives a registered segment a symmetric window if it has none. Collective.
   // Returns onecclNotImplemented when oneCCL cannot create symmetric windows
   // here. Caller must hold memory_registration_mutex_.

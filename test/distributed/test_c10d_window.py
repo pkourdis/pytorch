@@ -69,23 +69,15 @@ class AbstractWindowTest:
             self.skipTest(f"{self.backend_name} does not support windows")
 
     def _make_pool(self):
-        pool = self.device_module.MemPool(self.backend.mem_allocator)
-        if self.backend_name == "xccl2":
-            # xccl2 windows need oneCCL symmetric windows on the pool's
-            # segments. register_mem_pool needs an initialized communicator.
-            dist.barrier()
-            self.backend.register_mem_pool(pool, symm=True)
-        return pool
+        return self.device_module.MemPool(self.backend.mem_allocator)
 
     def _probe_window_support(self, pool):
         # Symmetric-window registration needs a transport that can expose
         # VMM-backed memory across ranks (NVLink intra-node or IB inter-node).
         # The probe is collective, so every rank succeeds or skips together.
-        # Allocating is part of it: a segment of an xccl2 symm=True pool gets
-        # its window as it is allocated.
+        with self.device_module.use_mem_pool(pool):
+            probe_buf = torch.empty(1, dtype=torch.float, device=self.device)
         try:
-            with self.device_module.use_mem_pool(pool):
-                probe_buf = torch.empty(1, dtype=torch.float, device=self.device)
             probe_win = dist._new_window()
             probe_win.tensor_register(probe_buf)
             probe_win.tensor_deregister()
@@ -198,23 +190,16 @@ class AbstractWindowTest:
         # register_mem_pool(symm=True) gives the pool's existing and new
         # segments symmetric windows; deregister_mem_pool tears them down.
         self._init_backend()
-        # xccl2 windows live only in symmetric windows, so pool must not be
-        # probed before register_mem_pool(symm=True); xccl2 probes other_pool,
-        # which _make_pool registered symm=True, instead.
-        windows_need_symm = self.backend_name == "xccl2"
-        pool = self.device_module.MemPool(self.backend.mem_allocator)
+        # Probe before register_mem_pool: allocating from a symm=True pool
+        # raises, rather than skips, without a symmetric-memory transport.
+        # The probe's segment belongs to pool, so deregister_mem_pool(pool)
+        # also tears it down.
+        pool = self._make_pool()
+        self._probe_window_support(pool)
         # A window outside the symm pool, to check put's source validation
         # after deregister_mem_pool.
         other_pool = self._make_pool()
-        if windows_need_symm:
-            self._probe_window_support(other_pool)
-        else:
-            # Probe before register_mem_pool: allocating from a symm=True pool
-            # raises, rather than skips, without a symmetric-memory transport.
-            # The probe's segment belongs to pool, so deregister_mem_pool(pool)
-            # also tears it down.
-            self._probe_window_support(pool)
-            self.backend.register_mem_pool(other_pool)
+        self.backend.register_mem_pool(other_pool)
         with self.device_module.use_mem_pool(other_pool):
             other_buf = torch.zeros(1, device=self.device)
         other_win = dist._new_window(other_buf)
@@ -225,7 +210,7 @@ class AbstractWindowTest:
         with self.device_module.use_mem_pool(pool):
             old_seg = torch.full((3 << 20,), float(self.rank), device=self.device)
         self.backend.register_mem_pool(pool, symm=True)
-        # Reuses the probe's segment where pool was probed.
+        # Reuses the probe's segment.
         with self.device_module.use_mem_pool(pool):
             win_buf = torch.zeros(2 * self.world_size, device=self.device)
         win = dist._new_window(win_buf)

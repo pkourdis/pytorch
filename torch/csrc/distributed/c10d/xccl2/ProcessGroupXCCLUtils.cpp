@@ -443,22 +443,53 @@ onecclResult_t ProcessGroupXCCL::ensureSymmetricWindowLocked(
   return onecclSuccess;
 }
 
-std::pair<onecclWindow_t, size_t> ProcessGroupXCCL::lookupSegmentWindow(
-    const void* ptr) {
-  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+ProcessGroupXCCL::RegistrationMap::iterator ProcessGroupXCCL::
+    findContainingRegistrationLocked(const void* ptr) {
   // The map is sorted by base address, so the containing segment, if any, is
   // the last one whose base is at most ptr.
   auto it = memoryRegistrationHandles_.upper_bound(ptr);
   if (it == memoryRegistrationHandles_.begin()) {
-    return {nullptr, 0};
+    return memoryRegistrationHandles_.end();
   }
   --it;
   const auto offset = static_cast<size_t>(
       static_cast<const char*>(ptr) - static_cast<const char*>(it->first));
-  if (offset >= it->second.len || it->second.winHandle == nullptr) {
+  return offset < it->second.len ? it : memoryRegistrationHandles_.end();
+}
+
+std::pair<onecclWindow_t, size_t> ProcessGroupXCCL::lookupSegmentWindow(
+    const void* ptr) {
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+  auto it = findContainingRegistrationLocked(ptr);
+  if (it == memoryRegistrationHandles_.end() ||
+      it->second.winHandle == nullptr) {
     return {nullptr, 0};
   }
-  return {it->second.winHandle, offset};
+  return {
+      it->second.winHandle,
+      static_cast<size_t>(
+          static_cast<const char*>(ptr) - static_cast<const char*>(it->first))};
+}
+
+void ProcessGroupXCCL::ensureSegmentWindow(const void* ptr) {
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+  auto it = findContainingRegistrationLocked(ptr);
+  TORCH_CHECK(
+      it != memoryRegistrationHandles_.end() &&
+          isXcclAllocatorSegment(it->first, it->second.len),
+      "WindowXCCL: the tensor must be allocated from the oneCCL MemPool, "
+      "torch.xpu.MemPool(backend.mem_allocator)");
+  const auto rc = ensureSymmetricWindowLocked(it);
+  TORCH_CHECK(
+      rc != onecclNotImplemented,
+      "WindowXCCL: oneCCL cannot create symmetric windows on this system; "
+      "oneCCL 2022.2 only creates them on Arc GPUs");
+  TORCH_CHECK(
+      rc == onecclSuccess,
+      "WindowXCCL: failed to register segment ",
+      it->first,
+      " as a oneCCL symmetric window: ",
+      xccl_api_->getErrorString(rc));
 }
 
 void ProcessGroupXCCL::deregister_address(

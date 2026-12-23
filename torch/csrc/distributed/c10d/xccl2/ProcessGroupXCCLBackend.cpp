@@ -24,6 +24,19 @@ namespace c10d::xccl2 {
 
 namespace {
 
+// Live getMemAllocator allocations, keyed by (device, base address), so a
+// oneCCL window is only created over onecclMemAlloc memory. The allocator is
+// process-wide, so the registry is too.
+struct XcclAllocatorSegmentRegistry {
+  std::mutex mutex;
+  std::map<std::pair<int, uintptr_t>, size_t> segments;
+};
+
+XcclAllocatorSegmentRegistry& xcclAllocatorSegmentRegistry() {
+  static auto* registry = new XcclAllocatorSegmentRegistry();
+  return *registry;
+}
+
 const std::vector<std::string> TORCH_XCCL_ASYNC_ERROR_HANDLING = {
     "TORCH_XCCL_ASYNC_ERROR_HANDLING"};
 
@@ -318,6 +331,9 @@ std::shared_ptr<c10::Allocator> ProcessGroupXCCL::getMemAllocator() {
               result == onecclSuccess,
               "onecclMemAlloc failed: ",
               xccl_api->getErrorString(result));
+          auto& registry = xcclAllocatorSegmentRegistry();
+          std::lock_guard<std::mutex> lock(registry.mutex);
+          registry.segments[{device, reinterpret_cast<uintptr_t>(ptr)}] = size;
           return ptr;
         },
         [xccl_api, selectDevice](
@@ -325,6 +341,11 @@ std::shared_ptr<c10::Allocator> ProcessGroupXCCL::getMemAllocator() {
           c10::OptionalDeviceGuard gpuGuard(
               at::Device(at::kXPU, static_cast<c10::DeviceIndex>(device)));
           selectDevice(xccl_api, device);
+          {
+            auto& registry = xcclAllocatorSegmentRegistry();
+            std::lock_guard<std::mutex> lock(registry.mutex);
+            registry.segments.erase({device, reinterpret_cast<uintptr_t>(ptr)});
+          }
           onecclResult_t result = xccl_api->memFree(ptr);
           TORCH_CHECK(
               result == onecclSuccess,
@@ -333,6 +354,15 @@ std::shared_ptr<c10::Allocator> ProcessGroupXCCL::getMemAllocator() {
         });
   }();
   return allocator;
+}
+
+bool ProcessGroupXCCL::isXcclAllocatorSegment(const void* ptr, size_t len)
+    const {
+  auto& registry = xcclAllocatorSegmentRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  auto it = registry.segments.find(
+      {static_cast<int>(device_.index()), reinterpret_cast<uintptr_t>(ptr)});
+  return it != registry.segments.end() && len <= it->second;
 }
 
 bool ProcessGroupXCCL::supportsWindow() const {

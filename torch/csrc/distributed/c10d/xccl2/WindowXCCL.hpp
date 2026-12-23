@@ -64,11 +64,12 @@ class WindowSignals {
   std::vector<uint64_t> received_;
 };
 
-// One-sided window over a oneCCL symmetric window, i.e. a tensor from a
-// MemPool(backend.mem_allocator) registered with register_mem_pool(symm=True),
-// as in nccl2. oneCCL 2022.2 only creates such windows on Arc GPUs and has no
-// host-side put/signal/waitSignal, so put copies into the peer's mapped buffer
-// on the operation stream and then signals; see WindowSignals.
+// One-sided window over a oneCCL symmetric window. As in nccl2, the tensor
+// must come from a MemPool(backend.mem_allocator), and tensor_register gives
+// its segment a window if register_mem_pool(symm=True) has not. oneCCL 2022.2
+// only creates such windows on Arc GPUs and has no host-side
+// put/signal/waitSignal, so put copies into the peer's mapped buffer on the
+// operation stream and then signals; see WindowSignals.
 //
 // Divergences from nccl2's WindowNCCL: peers are mapped directly, so
 // map_remote_tensor works for every rank and get_attr reports UNIFIED; the
