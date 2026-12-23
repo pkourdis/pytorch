@@ -255,6 +255,14 @@ class XcclApi {
       onecclComm_t comm,
       onecclWindow_t win) = 0;
 
+  // Rank peer's address `offset` bytes into `win`; null if peer's memory is
+  // not mapped here (e.g. it is on another node).
+  [[nodiscard]] virtual onecclResult_t getPeerDevicePointer(
+      onecclWindow_t win,
+      size_t offset,
+      int peer,
+      void** outPtr) = 0;
+
   [[nodiscard]] virtual onecclResult_t winGetUserPtr(
       onecclComm_t comm,
       onecclWindow_t win,
@@ -499,6 +507,12 @@ class DefaultXcclApi : public XcclApi {
   [[nodiscard]] onecclResult_t commWindowDeregister(
       onecclComm_t comm,
       onecclWindow_t win) override;
+
+  [[nodiscard]] onecclResult_t getPeerDevicePointer(
+      onecclWindow_t win,
+      size_t offset,
+      int peer,
+      void** outPtr) override;
 
   [[nodiscard]] onecclResult_t winGetUserPtr(
       onecclComm_t comm,

@@ -25,6 +25,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <ATen/ATen.h>
@@ -44,6 +45,7 @@
 namespace c10d::xccl2 {
 
 struct CoalescedBatchResult;
+class WindowSignals;
 
 // Hint key names for XCCL backend configuration
 constexpr std::string_view kHintIsHighPriorityStream =
@@ -244,6 +246,11 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   ::c10d::ErrorType getError() override;
   std::shared_ptr<c10::Allocator> getMemAllocator() override;
 
+  // Windows are oneCCL symmetric windows; see WindowXCCL.
+  bool supportsWindow() const override;
+  c10::intrusive_ptr<::c10d::Window> new_window(
+      const std::optional<at::Tensor>& tensor = std::nullopt) override;
+
   bool supportsAbortHooks() const override {
     return true;
   }
@@ -286,6 +293,9 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   // must call it with the same pool contents.
   void registerMemPool(at::xpu::MemPool* pool, bool symm = false);
   void deregisterMemPool(at::xpu::MemPool* pool);
+  // The oneCCL symmetric window of the registered segment containing ptr and
+  // ptr's byte offset in it, or {nullptr, 0} if the segment has no window.
+  std::pair<onecclWindow_t, size_t> lookupSegmentWindow(const void* ptr);
 
   // ---- accessors used by friend classes (work) ----
   XcclApi* getXcclApi() const {
@@ -310,6 +320,8 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   int64_t getCommPtr() const;
 
   friend class WorkXCCL;
+  friend class WindowXCCL;
+  friend class WindowSignals;
 
  protected:
   const std::shared_ptr<XcclEventPool>& getEventPool() const {
@@ -597,6 +609,13 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   // Returns onecclNotImplemented when oneCCL cannot create symmetric windows
   // here. Caller must hold memory_registration_mutex_.
   onecclResult_t ensureSymmetricWindowLocked(RegistrationMap::iterator it);
+
+  // Signal slots shared by this group's windows; created by the first
+  // new_window, which is collective.
+  std::shared_ptr<WindowSignals> window_signals_;
+  // Deregisters the signal pad's oneCCL window. Must run before xccl_comm_ is
+  // destroyed or dropped.
+  void releaseWindowSignals();
 };
 
 } // namespace c10d::xccl2

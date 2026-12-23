@@ -18,6 +18,7 @@
 #include <torch/csrc/xpu/XPUPluggableAllocator.h>
 
 #include <torch/csrc/distributed/c10d/xccl2/Logging.hpp>
+#include <torch/csrc/distributed/c10d/xccl2/WindowXCCL.hpp>
 
 namespace c10d::xccl2 {
 
@@ -332,6 +333,46 @@ std::shared_ptr<c10::Allocator> ProcessGroupXCCL::getMemAllocator() {
         });
   }();
   return allocator;
+}
+
+bool ProcessGroupXCCL::supportsWindow() const {
+#ifdef XCCL_HAS_COMM_WINDOW_REGISTER
+  return true;
+#else
+  return false;
+#endif
+}
+
+c10::intrusive_ptr<::c10d::Window> ProcessGroupXCCL::new_window(
+    const std::optional<at::Tensor>& tensor) {
+  TORCH_CHECK(
+      supportsWindow(),
+      "ProcessGroupXCCL windows require oneCCL 2022.2 or later");
+  // new_window is collective, so like barrier() it may initialize the comm.
+  if (init_state_ != InitializationState::INITIALIZED) {
+    const auto device_count = c10::xpu::device_count_ensure_non_zero();
+    const at::Device fallback(
+        at::kXPU, static_cast<c10::DeviceIndex>(getRank() % device_count));
+    ensureInitialized(
+        tensor.has_value() ? tensor->device()
+                           : getBoundDeviceId().value_or(fallback));
+  }
+  if (!window_signals_) {
+    window_signals_ = std::make_shared<WindowSignals>(*this);
+  }
+  auto window = c10::make_intrusive<WindowXCCL>(
+      c10::intrusive_ptr<ProcessGroupXCCL>::unsafe_reclaim_from_nonowning(this),
+      window_signals_);
+  if (tensor.has_value()) {
+    window->tensor_register(*tensor);
+  }
+  return window;
+}
+
+void ProcessGroupXCCL::releaseWindowSignals() {
+  if (window_signals_ && xccl_comm_) {
+    window_signals_->release(xccl_api_.get(), xccl_comm_);
+  }
 }
 
 // ---------------------------------------------------------------------------

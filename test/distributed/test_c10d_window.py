@@ -48,6 +48,12 @@ class AbstractWindowTest:
     def device_module(self):
         return torch.get_device_module(self.device_type)
 
+    @property
+    def copies_into_peers(self):
+        # xccl2 maps every peer's window directly (UNIFIED) and puts with a
+        # copy, which can read any tensor on the device.
+        return self.backend_name == "xccl2"
+
     @classmethod
     def backend_str(cls, device):
         return cls.backend_name
@@ -63,15 +69,23 @@ class AbstractWindowTest:
             self.skipTest(f"{self.backend_name} does not support windows")
 
     def _make_pool(self):
-        return self.device_module.MemPool(self.backend.mem_allocator)
+        pool = self.device_module.MemPool(self.backend.mem_allocator)
+        if self.backend_name == "xccl2":
+            # xccl2 windows need oneCCL symmetric windows on the pool's
+            # segments. register_mem_pool needs an initialized communicator.
+            dist.barrier()
+            self.backend.register_mem_pool(pool, symm=True)
+        return pool
 
     def _probe_window_support(self, pool):
         # Symmetric-window registration needs a transport that can expose
         # VMM-backed memory across ranks (NVLink intra-node or IB inter-node).
         # The probe is collective, so every rank succeeds or skips together.
-        with self.device_module.use_mem_pool(pool):
-            probe_buf = torch.empty(1, dtype=torch.float, device=self.device)
+        # Allocating is part of it: a segment of an xccl2 symm=True pool gets
+        # its window as it is allocated.
         try:
+            with self.device_module.use_mem_pool(pool):
+                probe_buf = torch.empty(1, dtype=torch.float, device=self.device)
             probe_win = dist._new_window()
             probe_win.tensor_register(probe_buf)
             probe_win.tensor_deregister()
@@ -184,19 +198,26 @@ class AbstractWindowTest:
         # register_mem_pool(symm=True) gives the pool's existing and new
         # segments symmetric windows; deregister_mem_pool tears them down.
         self._init_backend()
-        # Probe before register_mem_pool: allocating from a symm=True pool
-        # raises, rather than skips, without a symmetric-memory transport.
-        # The probe's segment belongs to pool, so deregister_mem_pool(pool)
-        # also tears it down.
-        pool = self._make_pool()
-        self._probe_window_support(pool)
-        # A window outside the symm pool, to check put's source validation
-        # after deregister_mem_pool.
-        other_pool = self._make_pool()
-        self.backend.register_mem_pool(other_pool)
-        with self.device_module.use_mem_pool(other_pool):
-            other_buf = torch.zeros(1, device=self.device)
-        other_win = dist._new_window(other_buf)
+        # xccl2 windows live only in symmetric windows, so it probes after
+        # register_mem_pool(symm=True) and has no window outside the symm pool.
+        windows_need_symm = self.backend_name == "xccl2"
+        pool = self.device_module.MemPool(self.backend.mem_allocator)
+        if windows_need_symm:
+            # register_mem_pool needs an initialized communicator.
+            dist.barrier()
+        else:
+            # Probe before register_mem_pool: allocating from a symm=True pool
+            # raises, rather than skips, without a symmetric-memory transport.
+            # The probe's segment belongs to pool, so deregister_mem_pool(pool)
+            # also tears it down.
+            self._probe_window_support(pool)
+            # A window outside the symm pool, to check put's source validation
+            # after deregister_mem_pool.
+            other_pool = self._make_pool()
+            self.backend.register_mem_pool(other_pool)
+            with self.device_module.use_mem_pool(other_pool):
+                other_buf = torch.zeros(1, device=self.device)
+            other_win = dist._new_window(other_buf)
         next_rank = (self.rank + 1) % self.world_size
         prev_rank = (self.rank - 1) % self.world_size
         # Allocations of at least 10 MiB get their own segments. This one
@@ -204,6 +225,8 @@ class AbstractWindowTest:
         with self.device_module.use_mem_pool(pool):
             old_seg = torch.full((3 << 20,), float(self.rank), device=self.device)
         self.backend.register_mem_pool(pool, symm=True)
+        if windows_need_symm:
+            self._probe_window_support(pool)
         # Reuses the probe's segment.
         with self.device_module.use_mem_pool(pool):
             win_buf = torch.zeros(2 * self.world_size, device=self.device)
@@ -223,14 +246,16 @@ class AbstractWindowTest:
         win.tensor_deregister()
         del win, win_buf
         self.backend.deregister_mem_pool(pool)
-        # put validates its source locally, so this raises on every rank
-        # without communicating.
-        unregistered = "not in a registered symmetric window"
-        with self.assertRaisesRegex(RuntimeError, unregistered):
-            other_win.put(new_seg[:1], next_rank, 0, False)
-        other_win.tensor_deregister()
-        self.backend.deregister_mem_pool(other_pool)
-        del old_seg, new_seg, pool, other_win, other_buf, other_pool
+        if not windows_need_symm:
+            # put validates its source locally, so this raises on every rank
+            # without communicating.
+            unregistered = "not in a registered symmetric window"
+            with self.assertRaisesRegex(RuntimeError, unregistered):
+                other_win.put(new_seg[:1], next_rank, 0, False)
+            other_win.tensor_deregister()
+            self.backend.deregister_mem_pool(other_pool)
+            del other_win, other_buf, other_pool
+        del old_seg, new_seg, pool
         self.device_module.synchronize()
 
     def test_put_dtypes_and_sizes(self):
@@ -308,7 +333,28 @@ class AbstractWindowTest:
         win = dist._new_window(win_buf)
         dist.barrier()
         attr = win.get_attr((self.rank + 1) % self.world_size)
-        self.assertEqual(attr.access_type, WindowAccessType.SEPARATE)
+        expected = (
+            WindowAccessType.UNIFIED
+            if self.copies_into_peers
+            else WindowAccessType.SEPARATE
+        )
+        self.assertEqual(attr.access_type, expected)
+        win.tensor_deregister()
+
+    def test_map_remote_tensor_peer(self):
+        self._init_backend()
+        pool = self._make_pool()
+        self._probe_window_support(pool)
+        with self.device_module.use_mem_pool(pool):
+            win_buf = torch.full((16,), float(self.rank), device=self.device)
+        win = dist._new_window(win_buf)
+        peer = (self.rank + 1) % self.world_size
+        if win.get_attr(peer).access_type != WindowAccessType.UNIFIED:
+            win.tensor_deregister()
+            self.skipTest(f"{self.backend_name} does not map peer windows")
+        dist.barrier()
+        remote = win.map_remote_tensor(peer)
+        self.assertEqual(remote, torch.full_like(win_buf, float(peer)))
         win.tensor_deregister()
 
     def test_register_errors(self):
@@ -379,7 +425,7 @@ class AbstractWindowTest:
 
         # Only one rank calls put. A missing source must fail locally rather than
         # entering collective window registration and mismatching the barrier.
-        if self.rank == 0:
+        if self.rank == 0 and not self.copies_into_peers:
             unregistered = torch.ones(1, device=self.device)
             with self.assertRaisesRegex(RuntimeError, "not in a registered"):
                 win.put(unregistered, dst_rank, 0, False)

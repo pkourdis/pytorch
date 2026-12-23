@@ -336,6 +336,19 @@ onecclResult_t DefaultXcclApi::commWindowDeregister(
 #endif
 }
 
+onecclResult_t DefaultXcclApi::getPeerDevicePointer(
+    [[maybe_unused]] onecclWindow_t win,
+    [[maybe_unused]] size_t offset,
+    [[maybe_unused]] int peer,
+    [[maybe_unused]] void** outPtr) {
+#ifdef XCCL_HAS_COMM_WINDOW_REGISTER
+  std::lock_guard<std::mutex> lock(api_mutex_);
+  return onecclGetPeerDevicePointer(win, offset, peer, outPtr);
+#else
+  return onecclNotImplemented;
+#endif
+}
+
 // The put/signal RMA operations below have no oneCCL equivalent yet.
 onecclResult_t DefaultXcclApi::winGetUserPtr(
     [[maybe_unused]] onecclComm_t comm,

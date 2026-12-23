@@ -443,6 +443,24 @@ onecclResult_t ProcessGroupXCCL::ensureSymmetricWindowLocked(
   return onecclSuccess;
 }
 
+std::pair<onecclWindow_t, size_t> ProcessGroupXCCL::lookupSegmentWindow(
+    const void* ptr) {
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+  // The map is sorted by base address, so the containing segment, if any, is
+  // the last one whose base is at most ptr.
+  auto it = memoryRegistrationHandles_.upper_bound(ptr);
+  if (it == memoryRegistrationHandles_.begin()) {
+    return {nullptr, 0};
+  }
+  --it;
+  const auto offset = static_cast<size_t>(
+      static_cast<const char*>(ptr) - static_cast<const char*>(it->first));
+  if (offset >= it->second.len || it->second.winHandle == nullptr) {
+    return {nullptr, 0};
+  }
+  return {it->second.winHandle, offset};
+}
+
 void ProcessGroupXCCL::deregister_address(
     void* addr,
     bool from_allocator_hook) {

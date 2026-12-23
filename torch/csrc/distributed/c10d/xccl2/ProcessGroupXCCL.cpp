@@ -240,6 +240,7 @@ ProcessGroupXCCL::~ProcessGroupXCCL() {
 
     if (xccl_comm_) {
       if (xccl_api_) {
+        releaseWindowSignals();
         // Use destroy to free resources since oneCCL doesn't have abort api
         XCCL_CHECK_IGNORE(
             xccl_api_,
@@ -619,8 +620,10 @@ void ProcessGroupXCCL::finalize() {
   // Destroy XCCL communicator. If abortXcclComm() was called, xccl_comm_ is
   // already nullptr (and the memory hook detached), so this is skipped.
   if (xccl_comm_) {
-    // Deregister allocator segments while the communicator is still valid.
+    // Deregister allocator segments and windows while the communicator is
+    // still valid.
     detachMemoryHook();
+    releaseWindowSignals();
     // Reported, as nccl2 does; the comm is dropped first so nothing destroys
     // it twice.
     onecclComm_t comm = std::exchange(xccl_comm_, nullptr);
@@ -633,8 +636,10 @@ void ProcessGroupXCCL::finalize() {
 }
 
 void ProcessGroupXCCL::abortXcclComm() {
-  // Deregister allocator segments while the communicator is still valid.
+  // Deregister allocator segments and windows while the communicator is still
+  // valid.
   detachMemoryHook();
+  releaseWindowSignals();
 
   if (xccl_comm_) {
     // NOTE: oneCCL has no working abort -- XcclApi::commAbort returns

@@ -944,6 +944,7 @@ libtorch_xpu_distributed_sources = [
     "torch/csrc/distributed/c10d/xccl2/XCCLBootstrap.cpp",
     "torch/csrc/distributed/c10d/xccl2/WorkXCCL.cpp",
     "torch/csrc/distributed/c10d/xccl2/WorkXCCLQueue.cpp",
+    "torch/csrc/distributed/c10d/xccl2/WindowXCCL.cpp",
     "torch/csrc/distributed/c10d/xccl2/ProcessGroupXCCL.cpp",
     "torch/csrc/distributed/c10d/xccl2/ProcessGroupXCCLUtils.cpp",
     "torch/csrc/distributed/c10d/xccl2/ProcessGroupXCCLBackend.cpp",
