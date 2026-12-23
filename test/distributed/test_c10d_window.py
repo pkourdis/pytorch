@@ -51,7 +51,7 @@ class AbstractWindowTest:
     @property
     def copies_into_peers(self):
         # xccl2 maps every peer's window directly (UNIFIED) and puts with a
-        # copy, which can read any tensor on the device.
+        # copy.
         return self.backend_name == "xccl2"
 
     @classmethod
@@ -198,26 +198,26 @@ class AbstractWindowTest:
         # register_mem_pool(symm=True) gives the pool's existing and new
         # segments symmetric windows; deregister_mem_pool tears them down.
         self._init_backend()
-        # xccl2 windows live only in symmetric windows, so it probes after
-        # register_mem_pool(symm=True) and has no window outside the symm pool.
+        # xccl2 windows live only in symmetric windows, so pool must not be
+        # probed before register_mem_pool(symm=True); xccl2 probes other_pool,
+        # which _make_pool registered symm=True, instead.
         windows_need_symm = self.backend_name == "xccl2"
         pool = self.device_module.MemPool(self.backend.mem_allocator)
+        # A window outside the symm pool, to check put's source validation
+        # after deregister_mem_pool.
+        other_pool = self._make_pool()
         if windows_need_symm:
-            # register_mem_pool needs an initialized communicator.
-            dist.barrier()
+            self._probe_window_support(other_pool)
         else:
             # Probe before register_mem_pool: allocating from a symm=True pool
             # raises, rather than skips, without a symmetric-memory transport.
             # The probe's segment belongs to pool, so deregister_mem_pool(pool)
             # also tears it down.
             self._probe_window_support(pool)
-            # A window outside the symm pool, to check put's source validation
-            # after deregister_mem_pool.
-            other_pool = self._make_pool()
             self.backend.register_mem_pool(other_pool)
-            with self.device_module.use_mem_pool(other_pool):
-                other_buf = torch.zeros(1, device=self.device)
-            other_win = dist._new_window(other_buf)
+        with self.device_module.use_mem_pool(other_pool):
+            other_buf = torch.zeros(1, device=self.device)
+        other_win = dist._new_window(other_buf)
         next_rank = (self.rank + 1) % self.world_size
         prev_rank = (self.rank - 1) % self.world_size
         # Allocations of at least 10 MiB get their own segments. This one
@@ -225,9 +225,7 @@ class AbstractWindowTest:
         with self.device_module.use_mem_pool(pool):
             old_seg = torch.full((3 << 20,), float(self.rank), device=self.device)
         self.backend.register_mem_pool(pool, symm=True)
-        if windows_need_symm:
-            self._probe_window_support(pool)
-        # Reuses the probe's segment.
+        # Reuses the probe's segment where pool was probed.
         with self.device_module.use_mem_pool(pool):
             win_buf = torch.zeros(2 * self.world_size, device=self.device)
         win = dist._new_window(win_buf)
@@ -246,16 +244,14 @@ class AbstractWindowTest:
         win.tensor_deregister()
         del win, win_buf
         self.backend.deregister_mem_pool(pool)
-        if not windows_need_symm:
-            # put validates its source locally, so this raises on every rank
-            # without communicating.
-            unregistered = "not in a registered symmetric window"
-            with self.assertRaisesRegex(RuntimeError, unregistered):
-                other_win.put(new_seg[:1], next_rank, 0, False)
-            other_win.tensor_deregister()
-            self.backend.deregister_mem_pool(other_pool)
-            del other_win, other_buf, other_pool
-        del old_seg, new_seg, pool
+        # put validates its source locally, so this raises on every rank
+        # without communicating.
+        unregistered = "not in a registered symmetric window"
+        with self.assertRaisesRegex(RuntimeError, unregistered):
+            other_win.put(new_seg[:1], next_rank, 0, False)
+        other_win.tensor_deregister()
+        self.backend.deregister_mem_pool(other_pool)
+        del old_seg, new_seg, pool, other_win, other_buf, other_pool
         self.device_module.synchronize()
 
     def test_put_dtypes_and_sizes(self):
@@ -425,7 +421,7 @@ class AbstractWindowTest:
 
         # Only one rank calls put. A missing source must fail locally rather than
         # entering collective window registration and mismatching the barrier.
-        if self.rank == 0 and not self.copies_into_peers:
+        if self.rank == 0:
             unregistered = torch.ones(1, device=self.device)
             with self.assertRaisesRegex(RuntimeError, "not in a registered"):
                 win.put(unregistered, dst_rank, 0, False)

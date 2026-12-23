@@ -70,12 +70,11 @@ class WindowSignals {
 // host-side put/signal/waitSignal, so put copies into the peer's mapped buffer
 // on the operation stream and then signals; see WindowSignals.
 //
-// Divergences from nccl2's WindowNCCL: put's source may be any tensor on the
-// device; peers are mapped directly, so map_remote_tensor works for every rank
-// and get_attr reports UNIFIED; the signal kernels have no device timeout, so
-// a missing signal is caught only by the watchdog; and every rank must be on
-// one node. Peer mappings are owned by the segments' registration, so they
-// are valid until deregister_mem_pool.
+// Divergences from nccl2's WindowNCCL: peers are mapped directly, so
+// map_remote_tensor works for every rank and get_attr reports UNIFIED; the
+// signal kernels have no device timeout, so a missing signal is caught only by
+// the watchdog; and every rank must be on one node. Peer mappings are owned by
+// the segments' registration, so they are valid until deregister_mem_pool.
 class WindowXCCL : public ::c10d::Window {
  public:
   WindowXCCL(

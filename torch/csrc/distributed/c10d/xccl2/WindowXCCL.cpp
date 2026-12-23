@@ -321,6 +321,13 @@ c10::intrusive_ptr<::c10d::Work> WindowXCCL::put(
       " bytes) exceeds the window size (",
       peer_win_sizes_[peer],
       " bytes)");
+  // The copy could read any device tensor, but nccl2's ncclPutSignal needs
+  // its source in a symmetric window, so this matches it. Rank-local, as
+  // registration is collective.
+  TORCH_CHECK(
+      pg_->lookupSegmentWindow(tensor.const_data_ptr()).first != nullptr,
+      "WindowXCCL: source tensor is not in a registered symmetric window; "
+      "register it collectively before calling put");
 
   c10::DeviceGuard device_guard(pg_->getDevice());
   auto stream = pg_->getOperationStream(asyncOp);
