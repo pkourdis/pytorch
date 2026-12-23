@@ -4789,6 +4789,17 @@ Returns:
               &::c10d::xccl2::ProcessGroupXCCL::getError,
               py::call_guard<py::gil_scoped_release>())
           .def(
+              "register_mem_pool",
+              &::c10d::xccl2::ProcessGroupXCCL::registerMemPool,
+              py::arg("pool"),
+              py::arg("symm") = false,
+              R"(Register ``pool``'s segments with this communicator. ``symm=True`` is not supported yet.)")
+          .def(
+              "deregister_mem_pool",
+              &::c10d::xccl2::ProcessGroupXCCL::deregisterMemPool,
+              py::arg("pool"),
+              R"(Deregister ``pool``'s segments from this communicator.)")
+          .def(
               "perform_nocolor_split",
               &::c10d::xccl2::ProcessGroupXCCL::performNocolorSplit,
               py::call_guard<py::gil_scoped_release>())

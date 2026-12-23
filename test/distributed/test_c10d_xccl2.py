@@ -526,6 +526,60 @@ class ProcessGroupXCCL2Test(MultiProcContinuousTest):
         self.assertEqual(tensors[0].cpu(), expected)
         tensors.clear()
 
+    def _initialized_backend(self):
+        # xccl2 bootstraps its communicator on the first collective, and
+        # register_mem_pool needs it up.
+        dist.all_reduce(torch.zeros(1, device=self.device))
+        torch.xpu.synchronize()
+        return dist.get_backend_impl(device=self.device)
+
+    def _pool_all_reduce(self, t: torch.Tensor) -> None:
+        t.fill_(1.0)
+        dist.all_reduce(t)
+        self.assertEqual(t.cpu(), torch.full(t.shape, float(self.world_size)))
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_register_mem_pool(self) -> None:
+        backend = self._initialized_backend()
+        pool = torch.xpu.MemPool(backend.mem_allocator)
+        with torch.xpu.use_mem_pool(pool):
+            t = torch.empty(1 << 20, device=self.device)
+        backend.register_mem_pool(pool)
+        # Registering again is a no-op for segments that are already registered.
+        backend.register_mem_pool(pool)
+        self._pool_all_reduce(t)
+        backend.deregister_mem_pool(pool)
+        del t
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_register_mem_pool_round_trip(self) -> None:
+        # deregister_mem_pool releases segments the allocator hook registered;
+        # the next register_mem_pool has to register them again, and
+        # collectives work in between on the unregistered path.
+        backend = self._initialized_backend()
+        pool = torch.xpu.MemPool(backend.mem_allocator)
+        with torch.xpu.use_mem_pool(pool):
+            t = torch.empty(1 << 20, device=self.device)
+        for _ in range(2):
+            backend.register_mem_pool(pool)
+            self._pool_all_reduce(t)
+            backend.deregister_mem_pool(pool)
+            self._pool_all_reduce(t)
+        del t
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_register_mem_pool_errors(self) -> None:
+        backend = self._initialized_backend()
+        pool = torch.xpu.MemPool(backend.mem_allocator)
+        with self.assertRaisesRegex(RuntimeError, "symm=True"):
+            backend.register_mem_pool(pool, symm=True)
+        # The rejected pool was never recorded.
+        with self.assertRaisesRegex(RuntimeError, "not previously registered"):
+            backend.deregister_mem_pool(pool)
+
     @requires_xccl()
     @skip_if_lt_x_gpu(2)
     def test_unsupported_low_precision_dtypes(self) -> None:
