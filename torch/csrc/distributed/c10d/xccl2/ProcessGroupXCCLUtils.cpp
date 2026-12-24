@@ -629,6 +629,24 @@ void ProcessGroupXCCL::attachMemoryHook() {
 
 void ProcessGroupXCCL::detachMemoryHook() {
   XCCLCachingAllocatorHook::getInstance().deregisterComm(this);
+  // The hook dropped the registrations it made; as in nccl2, drop any others
+  // while the communicator is still valid, and forget them either way.
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+  if (xccl_comm_ != nullptr) {
+    for (const auto& [addr, handle] : memoryRegistrationHandles_) {
+      if (handle.winHandle != nullptr) {
+        XCCL_CHECK_IGNORE(
+            xccl_api_,
+            xccl_api_->commWindowDeregister(xccl_comm_, handle.winHandle),
+            "onecclCommWindowDeregister failed for segment");
+      }
+      XCCL_CHECK_IGNORE(
+          xccl_api_,
+          xccl_api_->commDeregister(xccl_comm_, handle.handle),
+          "onecclCommDeregister failed for segment");
+    }
+  }
+  memoryRegistrationHandles_.clear();
 }
 
 } // namespace c10d::xccl2
